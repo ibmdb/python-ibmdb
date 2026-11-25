@@ -463,6 +463,7 @@ static PyTypeObject stmt_handleType = {
 
 /* Forward declarations for functions used by rowset fetch helper */
 static RETCODE _python_ibm_db_get_data(stmt_handle *stmt_res, int col_num, short ctype, void *buff, int in_length, SQLINTEGER *out_length);
+static RETCODE _python_ibm_db_get_data_rest(stmt_handle *stmt_res, int col_num, short ctype, void **buff, int buff_size, SQLINTEGER *out_length);
 static void _python_ibm_db_init_error_info(stmt_handle *stmt_res);
 static int _python_ibm_db_get_result_set_info(stmt_handle *stmt_res);
 
@@ -3076,12 +3077,9 @@ static PyObject *_python_ibm_db_build_row_from_rowset(
 
             if (rc == SQL_SUCCESS_WITH_INFO)
             {
-                void *tmp = (void *)ALLOC_N(char, lob_length + INIT_BUFSIZ + len_terChar);
-                if (tmp == NULL) { PyMem_Del(out_ptr); PyErr_SetString(PyExc_Exception, "Failed to Allocate Memory for LOB Data"); Py_DECREF(row_tuple); return NULL; }
-                memcpy(tmp, out_ptr, INIT_BUFSIZ);
-                PyMem_Del(out_ptr); out_ptr = tmp;
-                rc = _python_ibm_db_get_data(stmt_res, col + 1, targetCType,
-                    (char *)out_ptr + INIT_BUFSIZ, lob_length + len_terChar, &lob_length);
+                rc = _python_ibm_db_get_data_rest(stmt_res, col + 1, targetCType, &out_ptr,
+                                                  INIT_BUFSIZ + len_terChar, &lob_length);
+                if (out_ptr == NULL) { Py_DECREF(row_tuple); return NULL; }
                 if (rc == SQL_ERROR)
                 {
                     PyMem_Del(out_ptr);
@@ -3092,16 +3090,16 @@ static PyObject *_python_ibm_db_build_row_from_rowset(
                 }
 #ifdef __MVS__
                 if (targetCType == SQL_C_BINARY)
-                    value = PyBytes_FromStringAndSize((char *)out_ptr, INIT_BUFSIZ + lob_length);
+                    value = PyBytes_FromStringAndSize((char *)out_ptr, lob_length);
                 else
                 {
-                    value = PyUnicode_DecodeLatin1((char *)out_ptr, INIT_BUFSIZ + lob_length, NULL);
+                    value = PyUnicode_DecodeLatin1((char *)out_ptr, lob_length, NULL);
                 }
 #else
                 if (len_terChar == sizeof(SQLWCHAR))
-                    value = getSQLWCharAsPyUnicodeObject(out_ptr, INIT_BUFSIZ + lob_length);
+                    value = getSQLWCharAsPyUnicodeObject(out_ptr, lob_length);
                 else
-                    value = PyBytes_FromStringAndSize((char *)out_ptr, INIT_BUFSIZ + lob_length);
+                    value = PyBytes_FromStringAndSize((char *)out_ptr, lob_length);
 #endif
             }
             else if (rc == SQL_ERROR)
@@ -15526,6 +15524,96 @@ static RETCODE _python_ibm_db_get_data(stmt_handle *stmt_res, int col_num, short
     return rc;
 }
 
+/*    static RETCODE _python_ibm_db_get_data_rest(stmt_handle *stmt_res, int col_num, short ctype, void **buff, int buff_size, SQLINTEGER *out_length) */
+/*
+ * Reads the rest of a column after a first SQLGetData call into *buff
+ * (buff_size bytes) returned SQL_SUCCESS_WITH_INFO with indicator *out_length.
+ * The indicator is either the full length or SQL_NO_TOTAL; for SQL_NO_TOTAL
+ * the buffer keeps growing until SQLGetData stops reporting truncation.
+ * Returns the last SQLGetData return code. Unless it is SQL_ERROR,
+ * *out_length then holds the number of data bytes in *buff, without any
+ * null terminator. If the buffer cannot be grown, *buff is freed and set to
+ * NULL, MemoryError is set, and SQL_ERROR is returned.
+ */
+static RETCODE _python_ibm_db_get_data_rest(stmt_handle *stmt_res, int col_num, short ctype, void **buff, int buff_size, SQLINTEGER *out_length)
+{
+    int len_terChar = 0;
+    int capacity = buff_size;   /* size of *buff */
+    int offset = 0;             /* where the last SQLGetData call wrote */
+    int received = 0;           /* data bytes in *buff */
+    int chunk, new_capacity;
+    SQLINTEGER indicator = *out_length;
+    RETCODE rc = SQL_SUCCESS_WITH_INFO;
+    void *new_buff = NULL;
+
+    LogMsg(INFO, "entry _python_ibm_db_get_data_rest()");
+    if (ctype == SQL_C_CHAR)
+    {
+        len_terChar = sizeof(char);
+    }
+    else if (ctype == SQL_C_WCHAR)
+    {
+        len_terChar = sizeof(SQLWCHAR);
+    }
+    while (rc == SQL_SUCCESS_WITH_INFO)
+    {
+        /* Data bytes the last call could store, leaving room for the terminator */
+        chunk = capacity - offset - len_terChar;
+        if (len_terChar > 1)
+        {
+            chunk -= chunk % len_terChar;
+        }
+        if (indicator != SQL_NO_TOTAL && indicator <= chunk)
+        {
+            /* Not truncated: the warning was about something else */
+            received = offset + (indicator > 0 ? indicator : 0);
+            break;
+        }
+        received = offset + chunk;
+        if (indicator == SQL_NO_TOTAL)
+        {
+            new_capacity = capacity <= INT_MAX / 2 ? capacity * 2 : INT_MAX;
+        }
+        else
+        {
+            new_capacity = indicator <= INT_MAX - len_terChar - offset ?
+                           offset + indicator + len_terChar : INT_MAX;
+        }
+        snprintf(messageStr, sizeof(messageStr),
+                 "Growing buffer: indicator=%d, received=%d, capacity=%d, new_capacity=%d",
+                 (int)indicator, received, capacity, new_capacity);
+        LogMsg(DEBUG, messageStr);
+        new_buff = NULL;
+        if (new_capacity > capacity)
+        {
+            new_buff = PyMem_Realloc(*buff, new_capacity);
+        }
+        if (new_buff == NULL)
+        {
+            LogMsg(ERROR, "Failed to grow buffer for column data");
+            PyMem_Del(*buff);
+            *buff = NULL;
+            PyErr_NoMemory();
+            return SQL_ERROR;
+        }
+        *buff = new_buff;
+        capacity = new_capacity;
+        offset = received;
+        rc = _python_ibm_db_get_data(stmt_res, col_num, ctype, (char *)*buff + offset,
+                                     capacity - offset, &indicator);
+        if (rc == SQL_SUCCESS)
+        {
+            chunk = capacity - offset - len_terChar;
+            received = offset + (indicator < 0 ? 0 : (indicator < chunk ? indicator : chunk));
+        }
+    }
+    *out_length = received;
+    snprintf(messageStr, sizeof(messageStr), "rc=%d, received=%d", rc, received);
+    LogMsg(DEBUG, messageStr);
+    LogMsg(INFO, "exit _python_ibm_db_get_data_rest()");
+    return rc;
+}
+
 /*!# ibm_db.result
  *
  * ===Description
@@ -15999,26 +16087,13 @@ static PyObject *ibm_db_result(PyObject *self, PyObject *args)
             if (rc == SQL_SUCCESS_WITH_INFO)
             {
                 LogMsg(DEBUG, "BLOB larger than INIT_BUFSIZ, reallocating buffer");
-                void *tmp_out_ptr = NULL;
-                SQLINTEGER total_length = INIT_BUFSIZ + out_length;
-                tmp_out_ptr = ALLOC_N(char, total_length);
-                if (tmp_out_ptr == NULL)
+                rc = _python_ibm_db_get_data_rest(stmt_res, col_num + 1, targetCType, &out_ptr,
+                                                  INIT_BUFSIZ, &out_length);
+                if (out_ptr == NULL)
                 {
                     LogMsg(ERROR, "Failed to reallocate memory for large BLOB");
-                    PyMem_Del(out_ptr);
-                    PyErr_SetString(PyExc_Exception,
-                                    "Failed to Reallocate Memory for Large BLOB");
                     return NULL;
                 }
-                memcpy(tmp_out_ptr, out_ptr, INIT_BUFSIZ);
-                PyMem_Del(out_ptr);
-                out_ptr = tmp_out_ptr;
-                rc = _python_ibm_db_get_data(stmt_res,
-                                                col_num + 1,
-                                                targetCType,
-                                                (char *)out_ptr + INIT_BUFSIZ,
-                                                total_length,
-            &out_length);
                 snprintf(messageStr, sizeof(messageStr),
                             "SQL_Get_Data (BLOB continuation) rc: %d, out_length: %d",
                             rc, out_length);
@@ -16032,12 +16107,12 @@ static PyObject *ibm_db_result(PyObject *self, PyObject *args)
                 if (stmt_res->s_bin_mode == CONVERT)
                 {
                     retVal = PyUnicode_FromStringAndSize((char *)out_ptr,
-                                                            total_length);
+                                                            out_length);
                 }
                 else
                 {
                     retVal = PyBytes_FromStringAndSize((char *)out_ptr,
-                                                        total_length);
+                                                        out_length);
                 }
                 if (retVal == NULL)
                 {
@@ -16110,15 +16185,12 @@ static PyObject *ibm_db_result(PyObject *self, PyObject *args)
             LogMsg(DEBUG, messageStr);
             if (rc == SQL_SUCCESS_WITH_INFO)
             {
-                void *tmp_out_ptr = NULL;
-
-                tmp_out_ptr = ALLOC_N(char, out_length + INIT_BUFSIZ + len_terChar);
-                memcpy(tmp_out_ptr, out_ptr, INIT_BUFSIZ);
-                PyMem_Del(out_ptr);
-                out_ptr = tmp_out_ptr;
-
-                rc = _python_ibm_db_get_data(stmt_res, col_num + 1, targetCType, (char *)out_ptr + INIT_BUFSIZ,
-                                             out_length + len_terChar, &out_length);
+                rc = _python_ibm_db_get_data_rest(stmt_res, col_num + 1, targetCType, &out_ptr,
+                                                  INIT_BUFSIZ + len_terChar, &out_length);
+                if (out_ptr == NULL)
+                {
+                    return NULL;
+                }
                 snprintf(messageStr, sizeof(messageStr), "SQL_Get_Data continued with rc: %d, out_length: %d", rc, out_length);
                 LogMsg(DEBUG, messageStr);
 
@@ -16131,11 +16203,11 @@ static PyObject *ibm_db_result(PyObject *self, PyObject *args)
                 }
                 if (len_terChar == sizeof(SQLWCHAR))
                 {
-                    retVal = getSQLWCharAsPyUnicodeObject(out_ptr, INIT_BUFSIZ + out_length);
+                    retVal = getSQLWCharAsPyUnicodeObject(out_ptr, out_length);
                 }
                 else
                 {
-                    retVal = PyBytes_FromStringAndSize((char *)out_ptr, INIT_BUFSIZ + out_length);
+                    retVal = PyBytes_FromStringAndSize((char *)out_ptr, out_length);
                 }
             }
             else if (rc == SQL_ERROR)
@@ -16717,17 +16789,15 @@ static PyObject *_python_ibm_db_bind_fetch_helper(PyObject *args, int op)
                 LogMsg(DEBUG, messageStr);
                 if (rc == SQL_SUCCESS_WITH_INFO)
                 {
-                    void *tmp_out_ptr = NULL;
-
                     snprintf(messageStr, sizeof(messageStr), "SQL_SUCCESS_WITH_INFO received. Preparing to allocate more memory. Initial out_length = %d", out_length);
                     LogMsg(DEBUG, messageStr);
-                    tmp_out_ptr = (void *)ALLOC_N(char, out_length + INIT_BUFSIZ + len_terChar);
-                    memcpy(tmp_out_ptr, out_ptr, INIT_BUFSIZ);
-                    PyMem_Del(out_ptr);
-                    out_ptr = tmp_out_ptr;
-
-                    rc = _python_ibm_db_get_data(stmt_res, column_number + 1, targetCType, (char *)out_ptr + INIT_BUFSIZ,
-                                                 out_length + len_terChar, &out_length);
+                    rc = _python_ibm_db_get_data_rest(stmt_res, column_number + 1, targetCType, &out_ptr,
+                                                      INIT_BUFSIZ + len_terChar, &out_length);
+                    if (out_ptr == NULL)
+                    {
+                        Py_XDECREF(return_value);
+                        return NULL;
+                    }
                     snprintf(messageStr, sizeof(messageStr), "Second fetch attempt: rc = %d, out_length = %d", rc, out_length);
                     LogMsg(DEBUG, messageStr);
                     if (rc == SQL_ERROR)
@@ -16748,13 +16818,13 @@ static PyObject *_python_ibm_db_bind_fetch_helper(PyObject *args, int op)
                     {
                         snprintf(messageStr, sizeof(messageStr), "Processing SQLWCHAR data: len_terChar = %d", len_terChar);
                         LogMsg(DEBUG, messageStr);
-                        value = getSQLWCharAsPyUnicodeObject(out_ptr, INIT_BUFSIZ + out_length);
+                        value = getSQLWCharAsPyUnicodeObject(out_ptr, out_length);
                     }
                     else
                     {
                         snprintf(messageStr, sizeof(messageStr), "Processing binary data: len_terChar = %d", len_terChar);
                         LogMsg(DEBUG, messageStr);
-                        value = PyBytes_FromStringAndSize((char *)out_ptr, INIT_BUFSIZ + out_length);
+                        value = PyBytes_FromStringAndSize((char *)out_ptr, out_length);
                     }
                 }
                 else if (rc == SQL_ERROR)
