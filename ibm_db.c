@@ -772,15 +772,19 @@ static void _python_ibm_db_free_conn_struct(conn_handle *handle)
         }
         Py_BEGIN_ALLOW_THREADS;
         SQLDisconnect((SQLHDBC)handle->hdbc);
-        snprintf(messageStr, sizeof(messageStr), "SQLDisconnect called with hdbc=%p", (void *)handle->hdbc);
-        LogMsg(DEBUG, messageStr);
         SQLFreeHandle(SQL_HANDLE_DBC, handle->hdbc);
-        snprintf(messageStr, sizeof(messageStr), "SQLFreeHandle called with SQL_HANDLE_DBC=%d, handle_hdbc=%p", SQL_HANDLE_DBC, (void *)handle->hdbc);
-        LogMsg(DEBUG, messageStr);
         /* Do NOT free the shared env handle for coordinated connections */
         if (!handle->flag_coordinated)
         {
             SQLFreeHandle(SQL_HANDLE_ENV, handle->henv);
+        }
+        Py_END_ALLOW_THREADS;
+        snprintf(messageStr, sizeof(messageStr), "SQLDisconnect called with hdbc=%p", (void *)handle->hdbc);
+        LogMsg(DEBUG, messageStr);
+        snprintf(messageStr, sizeof(messageStr), "SQLFreeHandle called with SQL_HANDLE_DBC=%d, handle_hdbc=%p", SQL_HANDLE_DBC, (void *)handle->hdbc);
+        LogMsg(DEBUG, messageStr);
+        if (!handle->flag_coordinated)
+        {
             snprintf(messageStr, sizeof(messageStr), "SQLFreeHandle called with SQL_HANDLE_ENV=%d, handle->henv=%p", SQL_HANDLE_ENV, (void *)handle->henv);
             LogMsg(DEBUG, messageStr);
         }
@@ -788,7 +792,6 @@ static void _python_ibm_db_free_conn_struct(conn_handle *handle)
         {
             LogMsg(INFO, "Coordinated connection: skipping SQLFreeHandle for shared env");
         }
-        Py_END_ALLOW_THREADS;
     }
     else
     {
@@ -1851,10 +1854,10 @@ static int _python_ibm_db_assign_options(void *handle, int type, long opt_key, P
             LogMsg(DEBUG, messageStr);
             Py_BEGIN_ALLOW_THREADS;
             rc = SQLSetConnectAttr((SQLHSTMT)((conn_handle *)handle)->hdbc, opt_key, (SQLPOINTER)option_str, SQL_NTS);
+            Py_END_ALLOW_THREADS;
             snprintf(messageStr, sizeof(messageStr), "SQLSetConnectAttr called with hdbc: %p, opt_key: %ld, option_str: %p, SQL_NTS, and retured rc: %d",
                      ((conn_handle *)handle)->hdbc, opt_key, (void *)option_str, rc);
             LogMsg(DEBUG, messageStr);
-            Py_END_ALLOW_THREADS;
 #else
             option_str = getUnicodeDataAsSQLWCHAR(data, &isNewBuffer, NULL);
             if (option_str == NULL)
@@ -1867,10 +1870,10 @@ static int _python_ibm_db_assign_options(void *handle, int type, long opt_key, P
             LogMsg(DEBUG, messageStr);
             Py_BEGIN_ALLOW_THREADS;
             rc = SQLSetConnectAttrW((SQLHSTMT)((conn_handle *)handle)->hdbc, opt_key, (SQLPOINTER)option_str, SQL_NTS);
+            Py_END_ALLOW_THREADS;
             snprintf(messageStr, sizeof(messageStr), "SQLSetConnectAttrW called with hdbc: %p, opt_key: %ld, option_str: %p, SQL_NTS, and retured rc: %d",
                      ((conn_handle *)handle)->hdbc, opt_key, (void *)option_str, rc);
             LogMsg(INFO, messageStr);
-            Py_END_ALLOW_THREADS;
 #endif
             if (rc == SQL_ERROR)
             {
@@ -1904,17 +1907,17 @@ static int _python_ibm_db_assign_options(void *handle, int type, long opt_key, P
 #ifdef __MVS__
             Py_BEGIN_ALLOW_THREADS;
             rc = SQLSetConnectAttr((SQLHSTMT)((conn_handle *)handle)->hdbc, opt_key, (SQLPOINTER)option_num, SQL_IS_INTEGER);
+            Py_END_ALLOW_THREADS;
             snprintf(messageStr, sizeof(messageStr), "SQLSetConnectAttr called with hdbc: %p, opt_key: %ld, option_num: %ld, SQL_IS_INTEGER, and retured rc: %d",
                      ((conn_handle *)handle)->hdbc, opt_key, (long)option_num, rc);
             LogMsg(DEBUG, messageStr);
-            Py_END_ALLOW_THREADS;
 #else
             Py_BEGIN_ALLOW_THREADS;
             rc = SQLSetConnectAttrW((SQLHSTMT)((conn_handle *)handle)->hdbc, opt_key, (SQLPOINTER)option_num, SQL_IS_INTEGER);
+            Py_END_ALLOW_THREADS;
             snprintf(messageStr, sizeof(messageStr), "SQLSetConnectAttrW called with hdbc: %p, opt_key: %ld, option_num: %ld, SQL_IS_INTEGER, and retured rc: %d",
                      ((conn_handle *)handle)->hdbc, opt_key, (long)option_num, rc);
             LogMsg(DEBUG, messageStr);
-            Py_END_ALLOW_THREADS;
 #endif
             if (rc == SQL_ERROR)
             {
@@ -2337,11 +2340,11 @@ static int _python_ibm_db_bind_column_helper(stmt_handle *stmt_res)
             }
             snprintf(messageStr, sizeof(messageStr), "Allocated memory for str_val with length %d", in_length);
             LogMsg(DEBUG, messageStr);
-            Py_BEGIN_ALLOW_THREADS;
             snprintf(messageStr, sizeof(messageStr),
                      "Calling SQLBindCol with parameters: hstmt=%p, col=%d, sql_type=SQL_C_CHAR, buffer_size=%d, out_length=%p",
                      stmt_res->hstmt, i + 1, in_length, &stmt_res->row_data[i].out_length);
             LogMsg(DEBUG, messageStr);
+            Py_BEGIN_ALLOW_THREADS;
             rc = SQLBindCol((SQLHSTMT)stmt_res->hstmt, (SQLUSMALLINT)(i + 1),
                             SQL_C_CHAR, row_data->str_val, in_length,
                             (SQLINTEGER *)(&stmt_res->row_data[i].out_length));
@@ -2517,10 +2520,10 @@ static int _python_ibm_db_bind_column_helper(stmt_handle *stmt_res)
         case SQL_INTEGER:
             snprintf(messageStr, sizeof(messageStr), "Case SQL_INTEGER for column index %d", i);
             LogMsg(DEBUG, messageStr);
-            Py_BEGIN_ALLOW_THREADS;
             snprintf(messageStr, sizeof(messageStr), "Calling SQLBindCol with parameters: hstmt=%p, col=%d, sql_type=SQL_C_DEFAULT, buffer=%p, buffer_size=%zu, out_length=%p",
                      stmt_res->hstmt, i + 1, &row_data->i_val, sizeof(row_data->i_val), &stmt_res->row_data[i].out_length);
             LogMsg(DEBUG, messageStr);
+            Py_BEGIN_ALLOW_THREADS;
             rc = SQLBindCol((SQLHSTMT)stmt_res->hstmt, (SQLUSMALLINT)(i + 1),
                             SQL_C_DEFAULT, &row_data->i_val,
                             sizeof(row_data->i_val),
@@ -2561,10 +2564,10 @@ static int _python_ibm_db_bind_column_helper(stmt_handle *stmt_res)
         case SQL_REAL:
             snprintf(messageStr, sizeof(messageStr), "Case SQL_REAL for column index %d", i);
             LogMsg(DEBUG, messageStr);
-            Py_BEGIN_ALLOW_THREADS;
             snprintf(messageStr, sizeof(messageStr), "Calling SQLBindCol with parameters: hstmt=%p, col=%d, sql_type=SQL_C_FLOAT, buffer=%p, buffer_size=%zu, out_length=%p",
                      stmt_res->hstmt, i + 1, &row_data->r_val, sizeof(row_data->r_val), &stmt_res->row_data[i].out_length);
             LogMsg(DEBUG, messageStr);
+            Py_BEGIN_ALLOW_THREADS;
             rc = SQLBindCol((SQLHSTMT)stmt_res->hstmt, (SQLUSMALLINT)(i + 1),
                             SQL_C_FLOAT, &row_data->r_val,
                             sizeof(row_data->r_val),
@@ -2583,10 +2586,10 @@ static int _python_ibm_db_bind_column_helper(stmt_handle *stmt_res)
         case SQL_FLOAT:
             snprintf(messageStr, sizeof(messageStr), "Case SQL_FLOAT for column index %d", i);
             LogMsg(DEBUG, messageStr);
-            Py_BEGIN_ALLOW_THREADS;
             snprintf(messageStr, sizeof(messageStr), "Calling SQLBindCol with parameters: hstmt=%p, col=%d, sql_type=SQL_C_DEFAULT, buffer=%p, buffer_size=%zu, out_length=%p",
                      stmt_res->hstmt, i + 1, &row_data->f_val, sizeof(row_data->f_val), &stmt_res->row_data[i].out_length);
             LogMsg(DEBUG, messageStr);
+            Py_BEGIN_ALLOW_THREADS;
             rc = SQLBindCol((SQLHSTMT)stmt_res->hstmt, (SQLUSMALLINT)(i + 1),
                             SQL_C_DEFAULT, &row_data->f_val,
                             sizeof(row_data->f_val),
@@ -3653,12 +3656,72 @@ static void _python_ibm_db_clear_stmt_err_cache(void)
     LogMsg(INFO, "exit _python_ibm_db_clear_stmt_err_cache()");
 }
 
+/* Copy a connection string into buf for logging, with the value of each
+ * PWD keyword replaced by ****. The caller's string is not changed.
+ */
+static const char *_python_ibm_db_mask_pwd(const char *conn_str, char *buf, size_t buf_len)
+{
+    const char *mask = "****";
+    size_t i = 0, o = 0, k, e;
+    int key_start = 1;
+
+    if (conn_str == NULL || buf_len == 0)
+    {
+        return conn_str;
+    }
+    while (conn_str[i] != '\0' && o + 1 < buf_len)
+    {
+        if (key_start)
+        {
+            k = i;
+            while (isspace((unsigned char)conn_str[k]))
+                k++;
+            /* NEWPWD= is masked as well as PWD= */
+            if (toupper((unsigned char)conn_str[k]) == 'N' &&
+                toupper((unsigned char)conn_str[k + 1]) == 'E' &&
+                toupper((unsigned char)conn_str[k + 2]) == 'W')
+                k += 3;
+            if (toupper((unsigned char)conn_str[k]) == 'P' &&
+                toupper((unsigned char)conn_str[k + 1]) == 'W' &&
+                toupper((unsigned char)conn_str[k + 2]) == 'D')
+            {
+                e = k + 3;
+                while (isspace((unsigned char)conn_str[e]))
+                    e++;
+                if (conn_str[e] == '=')
+                {
+                    while (i <= e && o + 1 < buf_len)
+                        buf[o++] = conn_str[i++];
+                    for (k = 0; mask[k] != '\0' && o + 1 < buf_len; k++)
+                        buf[o++] = mask[k];
+                    /* Skip the value, which may be enclosed in braces */
+                    i = e + 1;
+                    while (isspace((unsigned char)conn_str[i]))
+                        i++;
+                    if (conn_str[i] == '{')
+                    {
+                        while (conn_str[i] != '\0' && conn_str[i] != '}')
+                            i++;
+                    }
+                    while (conn_str[i] != '\0' && conn_str[i] != ';')
+                        i++;
+                    key_start = 0;
+                    continue;
+                }
+            }
+        }
+        key_start = (conn_str[i] == ';');
+        buf[o++] = conn_str[i++];
+    }
+    buf[o] = '\0';
+    return buf;
+}
+
 /*    static int _python_ibm_db_connect_helper( argc, argv, isPersistent ) */
 static PyObject *_python_ibm_db_connect_helper(PyObject *self, PyObject *args, int isPersistent)
 {
     LogMsg(INFO, "entry _python_ibm_db_connect_helper()");
     LogMsg(DEBUG, "In process of connection");
-    LogUTF8Msg(args);
     PyObject *databaseObj = NULL;
     PyObject *uidObj = NULL;
     PyObject *passwordObj = NULL;
@@ -3991,8 +4054,9 @@ static PyObject *_python_ibm_db_connect_helper(PyObject *self, PyObject *args, i
                                        database, SQL_NTS, NULL, 0, NULL,
                                        SQL_DRIVER_NOPROMPT);
                 Py_END_ALLOW_THREADS;
+                char maskedDatabase[sizeof(messageStr)];
                 snprintf(messageStr, sizeof(messageStr), "SQLDriverConnectW called with parameters: conn_res->hdbc=%p, SQLHWND=NULL, database=%s, SQL_NTS=%d, NULL, 0, NULL, SQL_DRIVER_NOPROMPT=%d and returned rc=%d",
-                         (void *)conn_res->hdbc, PyUnicode_AsUTF8(databaseObj), SQL_NTS, SQL_DRIVER_NOPROMPT, rc);
+                         (void *)conn_res->hdbc, _python_ibm_db_mask_pwd(PyUnicode_AsUTF8(databaseObj), maskedDatabase, sizeof(maskedDatabase)), SQL_NTS, SQL_DRIVER_NOPROMPT, rc);
                 LogMsg(DEBUG, messageStr);
             }
             else
@@ -4004,6 +4068,15 @@ static PyObject *_python_ibm_db_connect_helper(PyObject *self, PyObject *args, i
                     PyErr_SetString(PyExc_Exception, "Supplied Parameter is invalid");
                     return NULL;
                 }
+#ifdef __MVS__
+                Py_ssize_t databaseLen = PyUnicode_GetLength(databaseObj) * 2;
+                Py_ssize_t uidLen = PyUnicode_GetLength(uidObj) * 2;
+                Py_ssize_t passwordLen = PyUnicode_GetLength(passwordObj) * 2;
+#else
+                Py_ssize_t databaseLen = PyUnicode_GetLength(databaseObj);
+                Py_ssize_t uidLen = PyUnicode_GetLength(uidObj);
+                Py_ssize_t passwordLen = PyUnicode_GetLength(passwordObj);
+#endif
                 uid = getUnicodeDataAsSQLWCHAR(uidObj, &isNewBuffer, NULL);
                 if (uid != NULL)
                 {
@@ -4023,36 +4096,19 @@ static PyObject *_python_ibm_db_connect_helper(PyObject *self, PyObject *args, i
                     break;
                 }
                 Py_BEGIN_ALLOW_THREADS;
-#ifdef __MVS__
                 rc = SQLConnectW((SQLHDBC)conn_res->hdbc,
                                  database,
-                                 PyUnicode_GetLength(databaseObj) * 2,
+                                 databaseLen,
                                  uid,
-                                 PyUnicode_GetLength(uidObj) * 2,
+                                 uidLen,
                                  password,
-                                 PyUnicode_GetLength(passwordObj) * 2);
-			    snprintf(messageStr, sizeof(messageStr), "SQLConnectW called with parameters: conn_res->hdbc=%p, database=%s, databaseLen=%zd, uid=%s, uidLen=%zd, password=%s, passwordLen=%zd and returned rc=%d",
-                         (void *)conn_res->hdbc, PyUnicode_AsUTF8(databaseObj),
-                         PyUnicode_GetLength(databaseObj) * 2, PyUnicode_AsUTF8(uidObj),
-                         PyUnicode_GetLength(uidObj) * 2, PyUnicode_AsUTF8(passwordObj),
-                         PyUnicode_GetLength(passwordObj) * 2, rc);
-                LogMsg(DEBUG, messageStr);
-#else
-                rc = SQLConnectW((SQLHDBC)conn_res->hdbc,
-                                 database,
-                                 PyUnicode_GetLength(databaseObj),
-                                 uid,
-                                 PyUnicode_GetLength(uidObj),
-                                 password,
-                                 PyUnicode_GetLength(passwordObj));
-                snprintf(messageStr, sizeof(messageStr), "SQLConnectW called with parameters: conn_res->hdbc=%p, database=%s, databaseLen=%zd, uid=%s, uidLen=%zd, password=%s, passwordLen=%zd and returned rc=%d",
-                         (void *)conn_res->hdbc, PyUnicode_AsUTF8(databaseObj),
-                         PyUnicode_GetLength(databaseObj), PyUnicode_AsUTF8(uidObj),
-                         PyUnicode_GetLength(uidObj), PyUnicode_AsUTF8(passwordObj),
-                         PyUnicode_GetLength(passwordObj), rc);
-                LogMsg(DEBUG, messageStr);
-#endif
+                                 passwordLen);
                 Py_END_ALLOW_THREADS;
+                snprintf(messageStr, sizeof(messageStr), "SQLConnectW called with parameters: conn_res->hdbc=%p, database=%s, databaseLen=%zd, uid=%s, uidLen=%zd and returned rc=%d",
+                         (void *)conn_res->hdbc, PyUnicode_AsUTF8(databaseObj),
+                         databaseLen, PyUnicode_AsUTF8(uidObj),
+                         uidLen, rc);
+                LogMsg(DEBUG, messageStr);
             }
             if (rc == SQL_ERROR || rc == SQL_SUCCESS_WITH_INFO)
             {
@@ -4499,13 +4555,13 @@ static int _python_ibm_db_set_decfloat_rounding_mode_client(SQLHANDLE hdbc)
     LogMsg(DEBUG, messageStr);
     Py_BEGIN_ALLOW_THREADS;
     rc = SQLFetch(hstmt);
+    Py_END_ALLOW_THREADS;
     if (rc == SQL_SUCCESS_WITH_INFO)
     {
         _python_ibm_db_check_sql_errors((SQLHSTMT)hstmt,
                                         SQL_HANDLE_STMT, rc, 1, NULL,
                                         -1, 1);
     }
-    Py_END_ALLOW_THREADS;
     snprintf(messageStr, sizeof(messageStr), "SQLFetch result: rc=%d", rc);
     LogMsg(DEBUG, messageStr);
 
@@ -5275,7 +5331,6 @@ static int _python_ibm_db_debug(PyObject *self, PyObject *args)
 {
     PyObject *arg = NULL;
     const char *name = NULL;
-    char *prevName = fileName;
     char *newName = NULL;
 
     if (!PyArg_ParseTuple(args, "O", &arg))
@@ -5283,9 +5338,10 @@ static int _python_ibm_db_debug(PyObject *self, PyObject *args)
         return -1;
     }
 
-    /* LogMsg() can run without the GIL, so a replaced file name is kept
-     * rather than freed: another thread may still be reading it. */
+    /* LogMsg() is only called with the GIL held, and so is this function,
+     * so no other thread can be reading the previous file name here. */
     debug_mode = 0; // 0 means false by default
+    PyMem_Free(fileName);
     fileName = NULL;
 
     // Check if the argument is a boolean
@@ -5302,20 +5358,13 @@ static int _python_ibm_db_debug(PyObject *self, PyObject *args)
             return -1;
         }
         /* Keep a copy: the argument's UTF-8 buffer goes away with it */
-        if (prevName != NULL && strcmp(prevName, name) == 0)
+        newName = PyMem_Malloc(strlen(name) + 1);
+        if (newName == NULL)
         {
-            newName = prevName;
+            PyErr_NoMemory();
+            return -1;
         }
-        else
-        {
-            newName = PyMem_Malloc(strlen(name) + 1);
-            if (newName == NULL)
-            {
-                PyErr_NoMemory();
-                return -1;
-            }
-            strcpy(newName, name);
-        }
+        strcpy(newName, name);
         fileName = newName;
         debug_mode = 1; // Enable debug mode
         // Open the file and do debugging
@@ -9477,17 +9526,18 @@ static int _python_ibm_db_do_prepare(SQLHANDLE hdbc, SQLWCHAR *stmt, int stmt_si
 #ifdef __MVS__
     rc = SQLPrepareW((SQLHSTMT)stmt_res->hstmt, stmt,
                      stmt_size * 2);
+    Py_END_ALLOW_THREADS;
     snprintf(messageStr, sizeof(messageStr), "SQLPrepareW called with: hstmt=%p, stmt=%p, stmt_size=%d, and returned rc: %d",
              (void *)stmt_res->hstmt, (void *)stmt, stmt_size * 2, rc);
     LogMsg(DEBUG, messageStr);
 #else
     rc = SQLPrepareW((SQLHSTMT)stmt_res->hstmt, stmt,
                      stmt_size);
+    Py_END_ALLOW_THREADS;
     snprintf(messageStr, sizeof(messageStr), "SQLPrepareW called with: hstmt=%p, stmt=%p, stmt_size=%d, and returned rc: %d",
              (void *)stmt_res->hstmt, (void *)stmt, stmt_size, rc);
     LogMsg(DEBUG, messageStr);
 #endif
-    Py_END_ALLOW_THREADS;
 
     if (sp_starts_with_call(stmt)) {
         stmt_res->is_stored_procedure = 1;
@@ -9646,9 +9696,9 @@ static PyObject *ibm_db_exec(PyObject *self, PyObject *args)
         /* returns the stat_handle back to the calling function */
         Py_BEGIN_ALLOW_THREADS;
         rc = SQLAllocHandle(SQL_HANDLE_STMT, conn_res->hdbc, &(stmt_res->hstmt));
+        Py_END_ALLOW_THREADS;
         snprintf(messageStr, sizeof(messageStr), "SQLAllocHandle result: rc = %d, stmt_res->hstmt: %p", rc, (void *)stmt_res->hstmt);
         LogMsg(DEBUG, messageStr);
-        Py_END_ALLOW_THREADS;
         if (rc == SQL_ERROR)
         {
             _python_ibm_db_check_sql_errors(conn_res->hdbc, SQL_HANDLE_DBC, rc, 1,
@@ -9711,9 +9761,9 @@ static PyObject *ibm_db_exec(PyObject *self, PyObject *args)
 
         Py_BEGIN_ALLOW_THREADS;
         rc = SQLExecDirectW((SQLHSTMT)stmt_res->hstmt, stmt, SQL_NTS);
+        Py_END_ALLOW_THREADS;
         snprintf(messageStr, sizeof(messageStr), "SQLExecDirectW result: rc = %d", rc);
         LogMsg(DEBUG, messageStr);
-        Py_END_ALLOW_THREADS;
         if (rc < SQL_SUCCESS)
         {
             _python_ibm_db_check_sql_errors(stmt_res->hstmt, SQL_HANDLE_STMT, -1,
@@ -14000,14 +14050,15 @@ static PyObject *ibm_db_next_result(PyObject *self, PyObject *args)
         Py_BEGIN_ALLOW_THREADS;
 #ifdef __MVS__
         rc = SQLMoreResults((SQLHSTMT)stmt_res->hstmt);
+        Py_END_ALLOW_THREADS;
         snprintf(messageStr, sizeof(messageStr), "Called SQLMoreResults with Parameter hstmt=%p and returned rc=%d", (void *)stmt_res->hstmt, rc);
         LogMsg(DEBUG, messageStr);
 #else
         rc = SQLNextResult((SQLHSTMT)stmt_res->hstmt, (SQLHSTMT)new_hstmt);
+        Py_END_ALLOW_THREADS;
         snprintf(messageStr, sizeof(messageStr), "Called SQLNextResult with Parameter hstmt=%p, new_hstmt=%p and returned rc=%d", (void *)stmt_res->hstmt, (void *)new_hstmt, rc);
         LogMsg(DEBUG, messageStr);
 #endif
-        Py_END_ALLOW_THREADS;
 
         if (rc != SQL_SUCCESS)
         {
@@ -14308,17 +14359,17 @@ static PyObject *ibm_db_get_num_result(PyObject *self, PyObject *args)
             LogMsg(DEBUG, messageStr);
         }
 
-        Py_BEGIN_ALLOW_THREADS;
 #ifdef __MVS__
         /* z/OS DB2 ODBC only seems to have SQLGetDiagRec */
         LogMsg(DEBUG, "This system not have SQLGetDiagRec. rc set to SQL_SUCCESS");
         rc = SQL_SUCCESS;
 #else
+        Py_BEGIN_ALLOW_THREADS;
         rc = SQLGetDiagField(SQL_HANDLE_STMT, stmt_res->hstmt, 0,
                              SQL_DIAG_CURSOR_ROW_COUNT, &count, SQL_IS_INTEGER,
                              &strLenPtr);
-#endif
         Py_END_ALLOW_THREADS;
+#endif
         snprintf(messageStr, sizeof(messageStr),
                  "Called SQLGetDiagField with parameters: HandleType=SQL_HANDLE_STMT, StatementHandle=%p, RecordNumber=0, DiagField=SQL_DIAG_CURSOR_ROW_COUNT, RowCountPointer=%p, DataType=SQL_IS_INTEGER, StringLengthPointer=%p and returned rc=%d, count=%d",
                  stmt_res->hstmt, &count, &strLenPtr, rc, count);
@@ -16512,6 +16563,7 @@ static PyObject *_python_ibm_db_bind_fetch_helper(PyObject *args, int op)
             Py_BEGIN_ALLOW_THREADS;
             rc = SQLFetchScroll((SQLHSTMT)stmt_res->hstmt, SQL_FETCH_FIRST,
                                 row_number);
+            Py_END_ALLOW_THREADS;
             snprintf(messageStr, sizeof(messageStr), "SQLFetchScroll returned with rc: %d", rc);
             LogMsg(DEBUG, messageStr);
             if (rc == SQL_SUCCESS_WITH_INFO)
@@ -16520,7 +16572,6 @@ static PyObject *_python_ibm_db_bind_fetch_helper(PyObject *args, int op)
                                                 rc, 1,
                                                 NULL, -1, 1);
             }
-            Py_END_ALLOW_THREADS;
 
             if (row_number > 1 && (rc == SQL_SUCCESS || rc == SQL_SUCCESS_WITH_INFO))
             {
@@ -16531,6 +16582,7 @@ static PyObject *_python_ibm_db_bind_fetch_helper(PyObject *args, int op)
                 Py_BEGIN_ALLOW_THREADS;
                 rc = SQLFetchScroll((SQLHSTMT)stmt_res->hstmt, SQL_FETCH_RELATIVE,
                                     row_number - 1);
+                Py_END_ALLOW_THREADS;
                 snprintf(messageStr, sizeof(messageStr), "SQLFetchScroll returned with rc: %d", rc);
                 LogMsg(DEBUG, messageStr);
                 if (rc == SQL_SUCCESS_WITH_INFO)
@@ -16539,7 +16591,6 @@ static PyObject *_python_ibm_db_bind_fetch_helper(PyObject *args, int op)
                                                     rc, 1,
                                                     NULL, -1, 1);
                 }
-                Py_END_ALLOW_THREADS;
             }
         }
         else
@@ -16551,6 +16602,7 @@ static PyObject *_python_ibm_db_bind_fetch_helper(PyObject *args, int op)
             Py_BEGIN_ALLOW_THREADS;
             rc = SQLFetchScroll((SQLHSTMT)stmt_res->hstmt, SQL_FETCH_ABSOLUTE,
                                 row_number);
+            Py_END_ALLOW_THREADS;
             snprintf(messageStr, sizeof(messageStr), "SQLFetchScroll returned with rc: %d", rc);
             LogMsg(DEBUG, messageStr);
             if (rc == SQL_SUCCESS_WITH_INFO)
@@ -16559,7 +16611,6 @@ static PyObject *_python_ibm_db_bind_fetch_helper(PyObject *args, int op)
                                                 rc, 1,
                                                 NULL, -1, 1);
             }
-            Py_END_ALLOW_THREADS;
         }
 #else  /* PASE */
         LogMsg(DEBUG, "Calling SQLFetchScroll with SQL_FETCH_FIRST");
@@ -16569,6 +16620,7 @@ static PyObject *_python_ibm_db_bind_fetch_helper(PyObject *args, int op)
         Py_BEGIN_ALLOW_THREADS;
         rc = SQLFetchScroll((SQLHSTMT)stmt_res->hstmt, SQL_FETCH_FIRST,
                             row_number);
+        Py_END_ALLOW_THREADS;
         snprintf(messageStr, sizeof(messageStr), "SQLFetchScroll returned with rc: %d", rc);
         LogMsg(DEBUG, messageStr);
         if (rc == SQL_SUCCESS_WITH_INFO)
@@ -16577,7 +16629,6 @@ static PyObject *_python_ibm_db_bind_fetch_helper(PyObject *args, int op)
                                             rc, 1,
                                             NULL, -1, 1);
         }
-        Py_END_ALLOW_THREADS;
 
         if (row_number > 1 && (rc == SQL_SUCCESS || rc == SQL_SUCCESS_WITH_INFO))
         {
@@ -16589,6 +16640,7 @@ static PyObject *_python_ibm_db_bind_fetch_helper(PyObject *args, int op)
 
             rc = SQLFetchScroll((SQLHSTMT)stmt_res->hstmt, SQL_FETCH_RELATIVE,
                                 row_number - 1);
+            Py_END_ALLOW_THREADS;
             snprintf(messageStr, sizeof(messageStr), "SQLFetchScroll returned with rc: %d", rc);
             LogMsg(DEBUG, messageStr);
             if (rc == SQL_SUCCESS_WITH_INFO)
@@ -16597,7 +16649,6 @@ static PyObject *_python_ibm_db_bind_fetch_helper(PyObject *args, int op)
                                                 rc, 1,
                                                 NULL, -1, 1);
             }
-            Py_END_ALLOW_THREADS;
         }
 #endif /* PASE */
     }
@@ -16617,14 +16668,13 @@ static PyObject *_python_ibm_db_bind_fetch_helper(PyObject *args, int op)
         Py_BEGIN_ALLOW_THREADS;
 
         rc = SQLFetch((SQLHSTMT)stmt_res->hstmt);
+        Py_END_ALLOW_THREADS;
         snprintf(messageStr, sizeof(messageStr), "SQLFetch returned with rc: %d", rc);
         if (rc == SQL_SUCCESS_WITH_INFO)
         {
             _python_ibm_db_check_sql_errors(stmt_res->hstmt, SQL_HANDLE_STMT,
                                             rc, 1, NULL, -1, 1);
         }
-
-        Py_END_ALLOW_THREADS;
     }
 
     if (rc == SQL_NO_DATA_FOUND)
@@ -17232,9 +17282,9 @@ static PyObject *ibm_db_fetch_row(PyObject *self, PyObject *args)
         Py_BEGIN_ALLOW_THREADS;
         rc = SQLFetchScroll((SQLHSTMT)stmt_res->hstmt, SQL_FETCH_ABSOLUTE,
                             row_number);
+        Py_END_ALLOW_THREADS;
         snprintf(messageStr, sizeof(messageStr), "SQLFetchScroll returned with rc: %d", rc);
         LogMsg(DEBUG, messageStr);
-        Py_END_ALLOW_THREADS;
         if (rc == SQL_SUCCESS_WITH_INFO)
         {
             _python_ibm_db_check_sql_errors((SQLHSTMT)stmt_res->hstmt,
@@ -17249,6 +17299,7 @@ static PyObject *ibm_db_fetch_row(PyObject *self, PyObject *args)
         Py_BEGIN_ALLOW_THREADS;
         rc = SQLFetchScroll((SQLHSTMT)stmt_res->hstmt, SQL_FETCH_FIRST,
                             row_number);
+        Py_END_ALLOW_THREADS;
         snprintf(messageStr, sizeof(messageStr), "SQLFetchScroll returned with rc: %d", rc);
         LogMsg(DEBUG, messageStr);
         if (rc == SQL_SUCCESS_WITH_INFO)
@@ -17257,7 +17308,6 @@ static PyObject *ibm_db_fetch_row(PyObject *self, PyObject *args)
                                             SQL_HANDLE_STMT, rc, 1, NULL,
                                             -1, 1);
         }
-        Py_END_ALLOW_THREADS;
 
         if (row_number > 1 && (rc == SQL_SUCCESS || rc == SQL_SUCCESS_WITH_INFO))
         {
@@ -17268,6 +17318,7 @@ static PyObject *ibm_db_fetch_row(PyObject *self, PyObject *args)
             Py_BEGIN_ALLOW_THREADS;
             rc = SQLFetchScroll((SQLHSTMT)stmt_res->hstmt, SQL_FETCH_RELATIVE,
                                 row_number - 1);
+            Py_END_ALLOW_THREADS;
             snprintf(messageStr, sizeof(messageStr), "SQLFetchScroll returned with rc: %d", rc);
             LogMsg(DEBUG, messageStr);
             if (rc == SQL_SUCCESS_WITH_INFO)
@@ -17276,7 +17327,6 @@ static PyObject *ibm_db_fetch_row(PyObject *self, PyObject *args)
                                                 SQL_HANDLE_STMT, rc, 1, NULL,
                                                 -1, 1);
             }
-            Py_END_ALLOW_THREADS;
         }
 #endif /* PASE */
     }
@@ -17295,9 +17345,9 @@ static PyObject *ibm_db_fetch_row(PyObject *self, PyObject *args)
         LogMsg(DEBUG, messageStr);
         Py_BEGIN_ALLOW_THREADS;
         rc = SQLFetch((SQLHSTMT)stmt_res->hstmt);
+        Py_END_ALLOW_THREADS;
         snprintf(messageStr, sizeof(messageStr), "SQLFetch returned with rc: %d", rc);
         LogMsg(DEBUG, messageStr);
-        Py_END_ALLOW_THREADS;
     }
 
     if (rc == SQL_SUCCESS || rc == SQL_SUCCESS_WITH_INFO)
@@ -19655,10 +19705,10 @@ static PyObject *ibm_db_active(PyObject *self, PyObject *args)
         Py_BEGIN_ALLOW_THREADS;
         rc = SQLGetConnectAttr(conn_res->hdbc, SQL_ATTR_PING_DB,
                                (SQLPOINTER)&conn_alive, 0, NULL);
+        Py_END_ALLOW_THREADS;
         snprintf(messageStr, sizeof(messageStr),
                  "SQLGetConnectAttr executed: rc=%d, conn_alive=%d", rc, conn_alive);
         LogMsg(DEBUG, messageStr);
-        Py_END_ALLOW_THREADS;
         if (rc == SQL_ERROR)
         {
             snprintf(messageStr, sizeof(messageStr),
