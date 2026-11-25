@@ -509,7 +509,7 @@ char *estrndup(char *data, int max)
         PyErr_SetString(PyExc_Exception, "Failed to Allocate Memory");
         return NULL;
     }
-    strcpy(dup, data);
+    snprintf(dup, len + 1, "%s", data);
     return dup;
 }
 
@@ -1090,7 +1090,7 @@ static void _python_ibm_db_check_sql_errors(SQLHANDLE handle, SQLSMALLINT hType,
     SQLCHAR msg[SQL_MAX_MESSAGE_LENGTH + 1] = {0};
     SQLCHAR sqlstate[SQL_SQLSTATE_SIZE + 1] = {0};
     SQLCHAR errMsg[DB2_MAX_ERR_MSG_LEN] = {0};
-    SQLCHAR errcode[SQL_SQLCODE_SIZE + 1] = {0};
+    SQLCHAR errcode[24] = {0};
     SQLINTEGER sqlcode = 0;
     SQLSMALLINT length = 0;
     char *p = NULL;
@@ -1104,7 +1104,7 @@ static void _python_ibm_db_check_sql_errors(SQLHANDLE handle, SQLSMALLINT hType,
                         SQL_MAX_MESSAGE_LENGTH + 1, &length);
     snprintf(messageStr, sizeof(messageStr), "SQLGetDiagRec returned rc1=%d, sqlstate=%s, sqlcode=%d, length=%d",
              rc1, sqlstate, sqlcode, length);
-    sprintf((char *)errcode, "SQLCODE=%d", (int)sqlcode);
+    snprintf((char *)errcode, sizeof(errcode), "SQLCODE=%d", (int)sqlcode);
     LogMsg(DEBUG, messageStr);
     if (rc1 == SQL_SUCCESS)
     {
@@ -15872,7 +15872,7 @@ static PyObject *ibm_db_result(PyObject *self, PyObject *args)
             {
                 sprintf(error, "Column information cannot be retrieved: %s",
                         IBM_DB_G(__python_stmt_err_msg));
-                strcpy(IBM_DB_G(__python_stmt_err_msg), error);
+                snprintf(IBM_DB_G(__python_stmt_err_msg), sizeof(IBM_DB_G(__python_stmt_err_msg)), "%s", error);
                 LogMsg(ERROR, error);
                 PyErr_Clear();
                 Py_RETURN_FALSE;
@@ -20187,7 +20187,7 @@ static void _build_client_err_list(error_msg_node *head_error_list, char *err_ms
     error_msg_node *tmp_err = NULL, *curr_err = head_error_list->next, *prv_err = NULL;
     tmp_err = ALLOC(error_msg_node);
     memset(tmp_err, 0, sizeof(error_msg_node));
-    strcpy(tmp_err->err_msg, err_msg);
+    snprintf(tmp_err->err_msg, sizeof(tmp_err->err_msg), "%s", err_msg);
     tmp_err->next = NULL;
     while (curr_err != NULL)
     {
