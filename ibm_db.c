@@ -10708,13 +10708,22 @@ static int _python_ibm_db_bind_data(stmt_handle *stmt_res, param_node *curr, PyO
                 else
                 {
                     PyObject *unicode_item = NULL;
+                    /* Set while tmp_uvalue points into a buffer view that
+                     * Python owns; it is released, not freed, after the copy. */
+                    Py_buffer tmp_buffer;
+                    int tmp_buffer_held = 0;
                     if (PyObject_CheckBuffer(item) && (curr->data_type == SQL_BLOB ||
                                                        curr->data_type == SQL_BINARY ||
                                                        curr->data_type == SQL_VARBINARY))
                     {
 #if PY_MAJOR_VERSION >= 3
-                        Py_buffer tmp_buffer;
-                        PyObject_GetBuffer(item, &tmp_buffer, PyBUF_SIMPLE);
+                        if (PyObject_GetBuffer(item, &tmp_buffer, PyBUF_SIMPLE) != 0)
+                        {
+                            LogMsg(ERROR, "PyObject_GetBuffer failed for binary array element");
+                            PyErr_Clear();
+                            return SQL_ERROR;
+                        }
+                        tmp_buffer_held = 1;
                         tmp_uvalue = tmp_buffer.buf;
                         curr->ivalue = tmp_buffer.len;
 #else
@@ -10830,7 +10839,14 @@ static int _python_ibm_db_bind_data(stmt_handle *stmt_res, param_node *curr, PyO
                         memcpy(dest_uvalue, tmp_uvalue, param_length);
                         param_size = curr->param_size;
                     }
-                    PyMem_Del(tmp_uvalue);
+                    if (tmp_buffer_held)
+                    {
+                        PyBuffer_Release(&tmp_buffer);
+                    }
+                    else
+                    {
+                        PyMem_Del(tmp_uvalue);
+                    }
                     Py_XDECREF(unicode_item);
                     snprintf(messageStr, sizeof(messageStr), "Memory copy results: dest_uvalue=%p, param_size=%d", (void *)dest_uvalue, param_size);
                     LogMsg(DEBUG, messageStr);
@@ -11025,9 +11041,29 @@ static int _python_ibm_db_bind_data(stmt_handle *stmt_res, param_node *curr, PyO
             {
 #if PY_MAJOR_VERSION >= 3
                 Py_buffer tmp_buffer;
-                PyObject_GetBuffer(bind_data, &tmp_buffer, PyBUF_SIMPLE);
-                curr->uvalue = tmp_buffer.buf;
+                if (PyObject_GetBuffer(bind_data, &tmp_buffer, PyBUF_SIMPLE) != 0)
+                {
+                    LogMsg(ERROR, "PyObject_GetBuffer failed for binary parameter");
+                    PyErr_Clear();
+                    return SQL_ERROR;
+                }
+                if (curr->uvalue != NULL) {
+                    PyMem_Del(curr->uvalue);
+                    curr->uvalue = NULL;
+                }
+                /* Copy the data so the view can be released here */
+                curr->uvalue = (SQLWCHAR *)ALLOC_N(char, tmp_buffer.len + 1);
+                if (curr->uvalue == NULL) {
+                    PyBuffer_Release(&tmp_buffer);
+                    LogMsg(ERROR, "Failed to allocate memory for binary parameter");
+                    PyErr_SetString(PyExc_MemoryError, "Failed to allocate memory for binary parameter");
+                    return SQL_ERROR;
+                }
+                memcpy(curr->uvalue, tmp_buffer.buf, tmp_buffer.len);
+                ((char *)curr->uvalue)[tmp_buffer.len] = '\0';
                 curr->ivalue = tmp_buffer.len;
+                isNewBuffer = 1;
+                PyBuffer_Release(&tmp_buffer);
                 snprintf(messageStr, sizeof(messageStr), "buffer: uvalue=%p, ivalue=%d", (void *)curr->uvalue, curr->ivalue);
                 LogMsg(DEBUG, messageStr);
 #else
@@ -11465,13 +11501,20 @@ static int _python_ibm_db_bind_data(stmt_handle *stmt_res, param_node *curr, PyO
                 }
                 else
                 {
+                    Py_buffer tmp_buffer;
+                    int tmp_buffer_held = 0;
                     if (PyObject_CheckBuffer(item) && (curr->data_type == SQL_BLOB ||
                                                        curr->data_type == SQL_BINARY ||
                                                        curr->data_type == SQL_VARBINARY))
                     {
 #if PY_MAJOR_VERSION >= 3
-                        Py_buffer tmp_buffer;
-                        PyObject_GetBuffer(item, &tmp_buffer, PyBUF_SIMPLE);
+                        if (PyObject_GetBuffer(item, &tmp_buffer, PyBUF_SIMPLE) != 0)
+                        {
+                            LogMsg(ERROR, "PyObject_GetBuffer failed for binary array element");
+                            PyErr_Clear();
+                            return SQL_ERROR;
+                        }
+                        tmp_buffer_held = 1;
                         tmp_svalue = tmp_buffer.buf;
                         curr->ivalue = tmp_buffer.len;
 #else
@@ -11518,6 +11561,10 @@ static int _python_ibm_db_bind_data(stmt_handle *stmt_res, param_node *curr, PyO
                     dest_svalue = memcpy(dest_svalue, tmp_svalue, param_length);
                     snprintf(messageStr, sizeof(messageStr), "Item %d: dest_svalue=%p, valueType=%d", i, (void *)dest_svalue, valueType);
                     LogMsg(DEBUG, messageStr);
+                    if (tmp_buffer_held)
+                    {
+                        PyBuffer_Release(&tmp_buffer);
+                    }
                     switch (curr->data_type)
                     {
                     case SQL_CLOB:
@@ -11688,6 +11735,8 @@ static int _python_ibm_db_bind_data(stmt_handle *stmt_res, param_node *curr, PyO
         }
         else /* To bind scalar values */
         {
+            Py_buffer tmp_buffer;
+            int tmp_buffer_held = 0;
             char *tmp;
             SQLUINTEGER alloc_len;
             snprintf(messageStr, sizeof(messageStr), "Binding scalar values: bind_data=%p, curr->data_type=%d", bind_data, curr->data_type);
@@ -11697,8 +11746,19 @@ static int _python_ibm_db_bind_data(stmt_handle *stmt_res, param_node *curr, PyO
                                                     curr->data_type == SQL_VARBINARY))
             {
 #if PY_MAJOR_VERSION >= 3
-                Py_buffer tmp_buffer;
-                PyObject_GetBuffer(bind_data, &tmp_buffer, PyBUF_SIMPLE);
+                if (PyObject_GetBuffer(bind_data, &tmp_buffer, PyBUF_SIMPLE) != 0)
+                {
+                    LogMsg(ERROR, "PyObject_GetBuffer failed for binary parameter");
+                    PyErr_Clear();
+                    return SQL_ERROR;
+                }
+                tmp_buffer_held = 1;
+                if (curr->svalue != NULL)
+                {
+                    PyMem_Del(curr->svalue);
+                    curr->svalue = NULL;
+                }
+                /* Points into the view until the copy below */
                 curr->svalue = tmp_buffer.buf;
                 curr->ivalue = tmp_buffer.len;
 #else
@@ -11746,6 +11806,10 @@ static int _python_ibm_db_bind_data(stmt_handle *stmt_res, param_node *curr, PyO
             memset(tmp, 0, alloc_len + 1);
             curr->svalue = memcpy(tmp, curr->svalue, param_length);
             curr->svalue[param_length] = '\0';
+            if (tmp_buffer_held)
+            {
+                PyBuffer_Release(&tmp_buffer);
+            }
             snprintf(messageStr, sizeof(messageStr), "After allocation: curr->svalue=%p, curr->ivalue=%d", curr->svalue, curr->ivalue);
             LogMsg(DEBUG, messageStr);
             switch (curr->data_type)
