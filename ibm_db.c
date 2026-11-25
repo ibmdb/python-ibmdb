@@ -211,6 +211,7 @@ typedef struct _param_cache_node
     SQLINTEGER *ivalueArray;          /* Temp storage array of values */
     double *fvalueArray;              /* Temp storage array of values */
     SQLINTEGER *bind_indicator_array; /* Temp storage array of values */
+    SQLINTEGER svalue_stride;         /* Per-element buffer length of a list bound in svalue, 0 if not set */
     SQLLEN cardinality;
     SQLLEN actual_cardinality;
     struct _param_cache_node *next;   /* Pointer to next node */
@@ -10128,6 +10129,7 @@ static int _python_ibm_db_bind_data(stmt_handle *stmt_res, param_node *curr, PyO
         return rc;
     }
 
+    curr->svalue_stride = 0;
     type = TYPE(bind_data);
     snprintf(messageStr, sizeof(messageStr), "Initial bind_data type: %d", type);
     LogMsg(DEBUG, messageStr);
@@ -10170,11 +10172,44 @@ static int _python_ibm_db_bind_data(stmt_handle *stmt_res, param_node *curr, PyO
             {
                 char *svalue = NULL;
                 Py_ssize_t n = PyList_Size(bind_data);
+                SQLINTEGER buf_len = MAX_PRECISION;
                 snprintf(messageStr, sizeof(messageStr), "PYTHON_LIST detected with size: %zd", n);
                 LogMsg(DEBUG, messageStr);
-                curr->svalue = (char *)ALLOC_N(char, (MAX_PRECISION) * (n));
+                /* Each item is bound as SQL_NTS, so its slot must hold the
+                 * longest item plus a terminator. */
+                for (i = 0; i < n; i++)
+                {
+                    item = PyList_GetItem(bind_data, i);
+                    if (TYPE(item) != PYTHON_NIL)
+                    {
+                        PyObject *str_item = PyObject_Str(item);
+#if PY_MAJOR_VERSION >= 3
+                        if (str_item != NULL)
+                        {
+                            PyObject *ascii_item = PyUnicode_AsASCIIString(str_item);
+                            Py_DECREF(str_item);
+                            str_item = ascii_item;
+                        }
+#endif
+                        if (str_item != NULL)
+                        {
+                            size_t item_len = strlen(PyBytes_AsString(str_item));
+                            if (item_len >= (size_t)buf_len)
+                            {
+                                buf_len = (SQLINTEGER)item_len + 1;
+                            }
+                            Py_DECREF(str_item);
+                        }
+                        else
+                        {
+                            PyErr_Clear();
+                        }
+                    }
+                }
+                curr->svalue = (char *)ALLOC_N(char, (buf_len) * (n));
+                curr->svalue_stride = buf_len;
                 curr->bind_indicator_array = (SQLINTEGER *)ALLOC_N(SQLINTEGER, n);
-                memset(curr->svalue, 0, MAX_PRECISION * n);
+                memset(curr->svalue, 0, buf_len * n);
                 for (i = 0; i < n; i++)
                 {
                     item = PyList_GetItem(bind_data, i);
@@ -10194,7 +10229,12 @@ static int _python_ibm_db_bind_data(stmt_handle *stmt_res, param_node *curr, PyO
 #endif
                         svalue = PyBytes_AsString(item);
                         curr->ivalue = strlen(svalue);
-                        memcpy(curr->svalue + (i * MAX_PRECISION), svalue, curr->ivalue);
+                        /* The item may have grown since the slots were sized */
+                        if (curr->ivalue >= (SQLUINTEGER)buf_len)
+                        {
+                            curr->ivalue = buf_len - 1;
+                        }
+                        memcpy(curr->svalue + (i * buf_len), svalue, curr->ivalue);
                         svalue = NULL;
                         snprintf(messageStr, sizeof(messageStr),
                                  "Processing list item index %d: svalue=%s, ivalue=%d", i, svalue, curr->ivalue);
@@ -10206,10 +10246,10 @@ static int _python_ibm_db_bind_data(stmt_handle *stmt_res, param_node *curr, PyO
                 Py_BEGIN_ALLOW_THREADS;
                 rc = SQLBindParameter(stmt_res->hstmt, curr->param_num,
                                       curr->param_type, SQL_C_CHAR, curr->data_type,
-                                      MAX_PRECISION, curr->scale, curr->svalue, MAX_PRECISION, &curr->bind_indicator_array[0]);
+                                      MAX_PRECISION, curr->scale, curr->svalue, buf_len, &curr->bind_indicator_array[0]);
                 Py_END_ALLOW_THREADS;
                 snprintf(messageStr, sizeof(messageStr), "Called SQLBindParameter with parameters: hstmt=%p, param_num=%d, param_type=%d, c_type=%d, data_type=%d, precision=%lu, scale=%d, svalue=%s, buffer_length=%lu, bind_indicator_array=%p and returned rc:%d",
-                         (void *)stmt_res->hstmt, curr->param_num, curr->param_type, SQL_C_CHAR, curr->data_type, (unsigned long)MAX_PRECISION, curr->scale, curr->svalue, (unsigned long)MAX_PRECISION, (void *)&curr->bind_indicator_array[0], rc);
+                         (void *)stmt_res->hstmt, curr->param_num, curr->param_type, SQL_C_CHAR, curr->data_type, (unsigned long)MAX_PRECISION, curr->scale, curr->svalue, (unsigned long)buf_len, (void *)&curr->bind_indicator_array[0], rc);
                 LogMsg(DEBUG, messageStr);
 #ifndef __MVS__
                 if (stmt_res->is_stored_procedure) {
@@ -11300,13 +11340,66 @@ static int _python_ibm_db_bind_data(stmt_handle *stmt_res, param_node *curr, PyO
             Py_ssize_t n = PyList_Size(bind_data);
             snprintf(messageStr, sizeof(messageStr), "Binding array of values: n=%zd", n);
             LogMsg(DEBUG, messageStr);
+            SQLUINTEGER buf_len;
             //For Null terminator
             if (curr->data_type == SQL_TYPE_TIMESTAMP)
                curr->param_size = curr->param_size + 1;
-            curr->svalue = (char *)ALLOC_N(char, curr->param_size *(n));
+            /* Each slot must hold the longest item plus the terminator that
+             * SQL_NTS binds (OUTPUT and INPUT_OUTPUT) need. */
+            buf_len = curr->param_size;
+            for (i = 0; i < n; i++)
+            {
+                Py_ssize_t item_len = 0;
+                item = PyList_GetItem(bind_data, i);
+                if (TYPE(item) == PYTHON_NIL)
+                {
+                    continue;
+                }
+                if (PyObject_CheckBuffer(item) && (curr->data_type == SQL_BLOB ||
+                                                   curr->data_type == SQL_BINARY ||
+                                                   curr->data_type == SQL_VARBINARY))
+                {
+#if PY_MAJOR_VERSION >= 3
+                    Py_buffer len_buffer;
+                    if (PyObject_GetBuffer(item, &len_buffer, PyBUF_SIMPLE) == 0)
+                    {
+                        item_len = len_buffer.len;
+                        PyBuffer_Release(&len_buffer);
+                    }
+                    else
+                    {
+                        PyErr_Clear();
+                    }
+#else
+                    const void *len_ptr = NULL;
+                    if (PyObject_AsReadBuffer(item, &len_ptr, &item_len) != 0)
+                    {
+                        PyErr_Clear();
+                    }
+#endif
+                }
+                else
+                {
+                    char *item_str = PyBytes_AsString(item);
+                    if (item_str != NULL)
+                    {
+                        item_len = strlen(item_str);
+                    }
+                    else
+                    {
+                        PyErr_Clear();
+                    }
+                }
+                if ((size_t)item_len >= buf_len)
+                {
+                    buf_len = (SQLUINTEGER)item_len + 1;
+                }
+            }
+            curr->svalue = (char *)ALLOC_N(char, buf_len *(n));
+            curr->svalue_stride = (SQLINTEGER)buf_len;
             paramValuePtr = (SQLPOINTER)curr->svalue;
             curr->bind_indicator_array = (SQLINTEGER *)ALLOC_N(SQLINTEGER, n);
-            memset(curr->svalue, 0, curr->param_size * n);
+            memset(curr->svalue, 0, buf_len * n);
 
             for (i = 0; i < n; i++)
             {
@@ -11339,6 +11432,12 @@ static int _python_ibm_db_bind_data(stmt_handle *stmt_res, param_node *curr, PyO
                         curr->ivalue = strlen(tmp_svalue);
                     }
                     param_length = curr->ivalue;
+                    /* The item may have grown since the slots were sized */
+                    if ((SQLUINTEGER)param_length >= buf_len)
+                    {
+                        param_length = buf_len - 1;
+                        curr->ivalue = param_length;
+                    }
                     snprintf(messageStr, sizeof(messageStr), "Item %d: tmp_svalue=%p, tmp_svalue_len=%d, param_length=%d", i, (void *)tmp_svalue, curr->ivalue, param_length);
                     LogMsg(DEBUG, messageStr);
                     /*
@@ -11362,7 +11461,7 @@ static int _python_ibm_db_bind_data(stmt_handle *stmt_res, param_node *curr, PyO
                         }
                     }
 
-                    dest_svalue = &curr->svalue[0] + (curr->param_size * i);
+                    dest_svalue = &curr->svalue[0] + (buf_len * i);
                     dest_svalue = memcpy(dest_svalue, tmp_svalue, param_length);
                     snprintf(messageStr, sizeof(messageStr), "Item %d: dest_svalue=%p, valueType=%d", i, (void *)dest_svalue, valueType);
                     LogMsg(DEBUG, messageStr);
@@ -11505,11 +11604,11 @@ static int _python_ibm_db_bind_data(stmt_handle *stmt_res, param_node *curr, PyO
             Py_BEGIN_ALLOW_THREADS;
             rc = SQLBindParameter(stmt_res->hstmt, curr->param_num,
                                   curr->param_type, valueType, curr->data_type, curr->param_size,
-                                  curr->scale, paramValuePtr, curr->param_size, &curr->bind_indicator_array[0]);
+                                  curr->scale, paramValuePtr, buf_len, &curr->bind_indicator_array[0]);
             Py_END_ALLOW_THREADS;
-            snprintf(messageStr, sizeof(messageStr), "SQLBindParameter called with parameters: stmt_handle=%p, param_num=%d, param_type=%d, valueType=%d, data_type=%d, param_size=%d, scale=%d, paramValuePtr=%p, param_size=%d, bind_indicator_array[0]=%d, and returned rc=%d",
+            snprintf(messageStr, sizeof(messageStr), "SQLBindParameter called with parameters: stmt_handle=%p, param_num=%d, param_type=%d, valueType=%d, data_type=%d, param_size=%d, scale=%d, paramValuePtr=%p, buffer_length=%d, bind_indicator_array[0]=%d, and returned rc=%d",
                      (void *)stmt_res->hstmt, curr->param_num, curr->param_type, valueType, curr->data_type,
-                     curr->param_size, curr->scale, (void *)paramValuePtr, curr->param_size, curr->bind_indicator_array[0], rc);
+                     curr->param_size, curr->scale, (void *)paramValuePtr, buf_len, curr->bind_indicator_array[0], rc);
             LogMsg(DEBUG, messageStr);
 
 #ifndef __MVS__
@@ -11537,6 +11636,7 @@ static int _python_ibm_db_bind_data(stmt_handle *stmt_res, param_node *curr, PyO
         else /* To bind scalar values */
         {
             char *tmp;
+            SQLUINTEGER alloc_len;
             snprintf(messageStr, sizeof(messageStr), "Binding scalar values: bind_data=%p, curr->data_type=%d", bind_data, curr->data_type);
             LogMsg(DEBUG, messageStr);
             if (PyObject_CheckBuffer(bind_data) && (curr->data_type == SQL_BLOB ||
@@ -11587,8 +11687,10 @@ static int _python_ibm_db_bind_data(stmt_handle *stmt_res, param_node *curr, PyO
                 }
             }
 
-            tmp = ALLOC_N(char, curr->ivalue + 1);
-            memset(tmp, 0, curr->ivalue + 1);
+            /* size can be smaller than the value; the copy needs the whole value */
+            alloc_len = ((SQLUINTEGER)param_length > curr->ivalue) ? (SQLUINTEGER)param_length : curr->ivalue;
+            tmp = ALLOC_N(char, alloc_len + 1);
+            memset(tmp, 0, alloc_len + 1);
             curr->svalue = memcpy(tmp, curr->svalue, param_length);
             curr->svalue[param_length] = '\0';
             snprintf(messageStr, sizeof(messageStr), "After allocation: curr->svalue=%p, curr->ivalue=%d", curr->svalue, curr->ivalue);
@@ -11757,6 +11859,37 @@ static int _python_ibm_db_bind_data(stmt_handle *stmt_res, param_node *curr, PyO
                 else // SQL_DECFLOAT
                     max_precn = curr->param_size;
 
+                /* Each slot must hold the longest item */
+                for (i = 0; i < n; i++)
+                {
+                    item = PyList_GetItem(bind_data, i);
+                    if (TYPE(item) != PYTHON_NIL)
+                    {
+                        PyObject *str_item = PyObject_Str(item);
+#if PY_MAJOR_VERSION >= 3
+                        if (str_item != NULL)
+                        {
+                            PyObject *ascii_item = PyUnicode_AsASCIIString(str_item);
+                            Py_DECREF(str_item);
+                            str_item = ascii_item;
+                        }
+#endif
+                        if (str_item != NULL)
+                        {
+                            size_t item_len = strlen(PyBytes_AsString(str_item));
+                            if (item_len > (size_t)max_precn)
+                            {
+                                max_precn = (int)item_len;
+                            }
+                            Py_DECREF(str_item);
+                        }
+                        else
+                        {
+                            PyErr_Clear();
+                        }
+                    }
+                }
+
                 snprintf(messageStr, sizeof(messageStr), "PYTHON_LIST detected with size: %zd, max_precision=%d", n, max_precn);
                 LogMsg(DEBUG, messageStr);
                 if (curr->svalue != NULL)
@@ -11766,6 +11899,7 @@ static int _python_ibm_db_bind_data(stmt_handle *stmt_res, param_node *curr, PyO
                 }
 
                 curr->svalue = (char *)ALLOC_N(char, max_precn *n);
+                curr->svalue_stride = max_precn;
                 paramValuePtr = (SQLPOINTER)curr->svalue;
                 curr->bind_indicator_array = (SQLINTEGER *)ALLOC_N(SQLINTEGER, n);
                 memset(curr->svalue, 0, max_precn * n);
@@ -11795,6 +11929,11 @@ static int _python_ibm_db_bind_data(stmt_handle *stmt_res, param_node *curr, PyO
 #endif
                         svalue = PyBytes_AsString(tempobj);
                         curr->ivalue = strlen(svalue);
+                        /* The item may have grown since the slots were sized */
+                        if (curr->ivalue > (SQLUINTEGER)max_precn)
+                        {
+                            curr->ivalue = max_precn;
+                        }
                         memcpy(curr->svalue + (i * max_precn), svalue, curr->ivalue);
                         valueType = SQL_C_CHAR;
                         paramValuePtr = (SQLPOINTER)(curr->svalue);
@@ -21279,6 +21418,8 @@ static PyObject* ibm_db_fetch_callproc(PyObject* self, PyObject* args)
                         curr->bind_indicator_array[i] != SQL_NULL_DATA &&
                         curr->bind_indicator_array[i] != SQL_NO_TOTAL) {
                         int max_precn = (curr->data_type == SQL_DECIMAL) ? MAX_PRECISION : curr->param_size;
+                        /* svalue lists are read at the stride they were bound with */
+                        SQLUINTEGER sv_stride = curr->svalue_stride ? (SQLUINTEGER)curr->svalue_stride : curr->param_size;
 
                         switch (curr->data_type) {
 							case SQL_CHAR: {
@@ -21316,7 +21457,7 @@ static PyObject* ibm_db_fetch_callproc(PyObject* self, PyObject* args)
 
                                 else if (curr->svalue) {
                                     LogMsg(DEBUG, "Processing SQL_CHAR array element using svalue");
-                                    char *elem_ptr = curr->svalue + i * curr->param_size;
+                                    char *elem_ptr = curr->svalue + i * sv_stride;
                                     size_t max_len = curr->param_size;
                                     size_t actual_len;
 #ifndef __MVS__
@@ -21384,7 +21525,7 @@ static PyObject* ibm_db_fetch_callproc(PyObject* self, PyObject* args)
                                     }
                                } else if (curr->svalue) {
                                      LogMsg(DEBUG, "Processing SQL_VARCHAR array element using svalue");
-                                     char *elem_ptr = curr->svalue + i * curr->param_size;
+                                     char *elem_ptr = curr->svalue + i * sv_stride;
                                      size_t max_len = curr->param_size;
                                      size_t actual_len;
 #ifndef __MVS__
@@ -21432,7 +21573,7 @@ static PyObject* ibm_db_fetch_callproc(PyObject* self, PyObject* args)
                                     }
                                 } else if(curr->svalue){
                                     LogMsg(DEBUG, "Processing SQL_BINARY/SQL_VARBINARY/SQL_LONGVARBINARY array element using svalue");
-                                    char *elem_ptr = curr->svalue + i * curr->param_size;
+                                    char *elem_ptr = curr->svalue + i * sv_stride;
                                     size_t actual_len;
 #ifndef __MVS__
                                     actual_len = strnlen(elem_ptr, curr->param_size);
@@ -21464,7 +21605,7 @@ static PyObject* ibm_db_fetch_callproc(PyObject* self, PyObject* args)
                                     elem = PyBytes_FromStringAndSize(elem_ptr, (Py_ssize_t)ind_len);
                                 } else if (curr->svalue) {
                                     LogMsg(DEBUG, "Processing SQL_BLOB array element using svalue");
-                                    char *ptr = curr->svalue + i * curr->param_size;
+                                    char *ptr = curr->svalue + i * sv_stride;
                                     elem = PyBytes_FromStringAndSize(ptr, (Py_ssize_t)ind_len);
                                 } else {
                                     Py_INCREF(Py_None);
@@ -21505,7 +21646,7 @@ static PyObject* ibm_db_fetch_callproc(PyObject* self, PyObject* args)
                                     }
                                 } else if (curr->svalue) {
                                     LogMsg(DEBUG, "Processing SQL_CLOB array element using svalue");
-                                    char *ptr = curr->svalue + i * curr->param_size;
+                                    char *ptr = curr->svalue + i * sv_stride;
                                     /* svalue path means data was bound as bytes (PYTHON_STRING) â€” return bytes */
                                     elem = PyBytes_FromStringAndSize(ptr, ind_len);
                                     snprintf(messageStr, sizeof(messageStr), "Array fetch exit: index=%d, elem=%p", i, (void*)elem);
@@ -21521,8 +21662,9 @@ static PyObject* ibm_db_fetch_callproc(PyObject* self, PyObject* args)
                             case SQL_BIGINT: {
                                 LogMsg(DEBUG, "Processing SQL_BIGINT array element");
                                 char tempStr[64] = {0};
-                                int copy_len = (MAX_PRECISION < sizeof(tempStr) - 1) ? MAX_PRECISION : sizeof(tempStr) - 1;
-                                memcpy(tempStr, curr->svalue + i * MAX_PRECISION, copy_len);
+                                int bigint_stride = curr->svalue_stride ? curr->svalue_stride : MAX_PRECISION;
+                                int copy_len = (bigint_stride < sizeof(tempStr) - 1) ? bigint_stride : sizeof(tempStr) - 1;
+                                memcpy(tempStr, curr->svalue + i * bigint_stride, copy_len);
                                 tempStr[copy_len] = '\0';
                                 snprintf(messageStr, sizeof(messageStr),"BIGINT buffer at index %d: '%s' (copy_len=%d)", i, tempStr, copy_len);
                                 LogMsg(DEBUG, messageStr);
@@ -21554,8 +21696,10 @@ static PyObject* ibm_db_fetch_callproc(PyObject* self, PyObject* args)
                                 LogMsg(DEBUG, "Processing SQL_DECIMAL/SQL_NUMERIC/SQL_DECFLOAT array element");
                                 if (curr->svalue != NULL) {
                                     char tempStr[128] = {0};
-                                    memcpy(tempStr, curr->svalue + i * max_precn, max_precn);
-                                    tempStr[max_precn - 1] = '\0';
+                                    int dec_stride = curr->svalue_stride ? curr->svalue_stride : max_precn;
+                                    int dec_copy = (dec_stride < (int)sizeof(tempStr)) ? dec_stride : (int)sizeof(tempStr);
+                                    memcpy(tempStr, curr->svalue + i * dec_stride, dec_copy);
+                                    tempStr[dec_copy - 1] = '\0';
 
                                     int len = strlen(tempStr);
                                     while (len > 0 && tempStr[len - 1] == ' ') {
@@ -21646,7 +21790,7 @@ static PyObject* ibm_db_fetch_callproc(PyObject* self, PyObject* args)
                             if(curr->svalue){
                                 snprintf(messageStr, sizeof(messageStr), "Processing %s array element using svalue", timestamp_type);
                                 LogMsg(DEBUG, messageStr);
-                                char *elem_ptr = curr->svalue + i * curr->param_size;
+                                char *elem_ptr = curr->svalue + i * sv_stride;
                                 size_t max_len = curr->param_size;
                                 size_t actual_len;
 #ifndef __MVS__
