@@ -9772,6 +9772,13 @@ static PyObject *ibm_db_free_result(PyObject *self, PyObject *args)
                 PyErr_Clear();
                 Py_RETURN_FALSE;
             }
+            /* SQL_CLOSE keeps column and parameter bindings. Drop them
+             * before freeing the buffers they point to.
+             */
+            Py_BEGIN_ALLOW_THREADS;
+            SQLFreeStmt((SQLHSTMT)stmt_res->hstmt, SQL_UNBIND);
+            SQLFreeStmt((SQLHSTMT)stmt_res->hstmt, SQL_RESET_PARAMS);
+            Py_END_ALLOW_THREADS;
         }
         _python_ibm_db_free_result_struct(stmt_res);
     }
