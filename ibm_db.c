@@ -5797,7 +5797,7 @@ static void _python_ibm_db_add_param_cache(stmt_handle *stmt_res, int param_no, 
 
         if (var_pyvalue != NULL)
         {
-            Py_DECREF(curr->var_pyvalue);
+            Py_XDECREF(curr->var_pyvalue);
             Py_INCREF(var_pyvalue);
             curr->var_pyvalue = var_pyvalue;
         }
@@ -10773,6 +10773,8 @@ static int _python_ibm_db_bind_data(stmt_handle *stmt_res, param_node *curr, PyO
                         size_t copy_len = (param_length <= curr->param_size)
                                           ? param_length : curr->param_size;
                         memcpy(dest_uvalue, tmp_uvalue, copy_len);
+                        /* Only the copied part is in the slot */
+                        param_length = (int)copy_len;
                         param_size = curr->param_size;
                     }
                     else if ((curr->data_type == SQL_BLOB || curr->data_type == SQL_BINARY ||
@@ -10900,9 +10902,9 @@ static int _python_ibm_db_bind_data(stmt_handle *stmt_res, param_node *curr, PyO
                         {
                             curr->bind_indicator_array[i] = param_length;
                         }
-                        if (dest_uvalue[20] == 'T')
+                        if (param_length > 10 * (int)sizeof(SQLWCHAR) && dest_uvalue[10] == (SQLWCHAR)'T')
                         {
-                            dest_uvalue[20] = ' ';
+                            dest_uvalue[10] = (SQLWCHAR)' ';
                         }
                         paramValuePtr = (SQLPOINTER)(curr->uvalue);
                         snprintf(messageStr, sizeof(messageStr), "Set bind_indicator_array[%d]=%d, valueType=%d, paramValuePtr=%p",
@@ -11592,13 +11594,13 @@ static int _python_ibm_db_bind_data(stmt_handle *stmt_res, param_node *curr, PyO
                             snprintf(messageStr, sizeof(messageStr), "For OUTPUT/INPUT_OUTPUT: curr->bind_indicator_array[%d]=%d", i, curr->bind_indicator_array[i]);
                             LogMsg(DEBUG, messageStr);
                         }
-                        if (dest_svalue[10] == 'T')
+                        if (param_length > 10 && curr->param_size > 10 && dest_svalue[10] == 'T')
                         {
                             dest_svalue[10] = ' ';
                         }
                         paramValuePtr = (SQLPOINTER)(curr->svalue);
                         snprintf(messageStr, sizeof(messageStr), "updated SQL_TYPE_TIMESTAMP case: valueType to %d, paramValuePtr to %p, dest_svalue[10]=%c",
-                                 valueType, (void *)paramValuePtr, dest_svalue[10]);
+                                 valueType, (void *)paramValuePtr, (param_length > 10 && curr->param_size > 10) ? dest_svalue[10] : ' ');
                         LogMsg(DEBUG, messageStr);
                         break;
 
@@ -11801,7 +11803,7 @@ static int _python_ibm_db_bind_data(stmt_handle *stmt_res, param_node *curr, PyO
                  */
             case SQL_TYPE_TIMESTAMP:
             case SQL_TYPE_TIMESTAMP_WITH_TIMEZONE:
-                snprintf(messageStr, sizeof(messageStr), "Data type: SQL_TYPE_TIMESTAMP or SQL_TYPE_TIMESTAMP_WITH_TIMEZONE. param_type=%d, param_length=%d, svalue[10]=%c", curr->param_type, param_length, curr->svalue[10]);
+                snprintf(messageStr, sizeof(messageStr), "Data type: SQL_TYPE_TIMESTAMP or SQL_TYPE_TIMESTAMP_WITH_TIMEZONE. param_type=%d, param_length=%d, svalue[10]=%c", curr->param_type, param_length, param_length > 10 ? curr->svalue[10] : ' ');
                 LogMsg(DEBUG, messageStr);
                 valueType = SQL_C_CHAR;
                 curr->bind_indicator = curr->ivalue;
@@ -11818,7 +11820,7 @@ static int _python_ibm_db_bind_data(stmt_handle *stmt_res, param_node *curr, PyO
                     snprintf(messageStr, sizeof(messageStr), "Binding for SQL_TYPE_TIMESTAMP or SQL_TYPE_TIMESTAMP_WITH_TIMEZONE. bind_indicator=%d", curr->bind_indicator);
                     LogMsg(DEBUG, messageStr);
                 }
-                if (curr->svalue[10] == 'T')
+                if (param_length > 10 && curr->svalue[10] == 'T')
                 {
                     curr->svalue[10] = ' ';
                 }
@@ -12835,12 +12837,12 @@ static PyObject *_python_ibm_db_execute_helper1(stmt_handle *stmt_res, PyObject 
             LogMsg(DEBUG, messageStr);
             if (numOpts > num)
             {
-                /* More are passed in -- Warning - Use the max number present */
+                /* More are passed in -- Error */
                 sprintf(error, "%d params bound not matching %d required",
                         numOpts, num);
                 LogMsg(WARNING, error);
                 PyErr_SetString(PyExc_Exception, error);
-                numOpts = stmt_res->num_params;
+                return NULL;
             }
             else if (numOpts < num)
             {
@@ -12893,6 +12895,11 @@ static PyObject *_python_ibm_db_execute_helper1(stmt_handle *stmt_res, PyObject 
                         stmt_res->num_params, num);
                 LogMsg(ERROR, error);
                 PyErr_SetString(PyExc_Exception, error);
+                /* Nothing bound at all is reported as "Parameters not bound" below */
+                if (stmt_res->head_cache_list != NULL)
+                {
+                    return NULL;
+                }
             }
             else if (num < stmt_res->num_params)
             {
@@ -20301,7 +20308,7 @@ static PyObject *ibm_db_execute_many(PyObject *self, PyObject *args)
                             for (i_tmp = i + 1; i_tmp < numOfRows; i_tmp++)
                             {
                                 param_tmp = PyTuple_GET_ITEM(params, i_tmp);
-                                if (!PyTuple_Check(param_tmp))
+                                if (!PyTuple_Check(param_tmp) || PyTuple_GET_SIZE(param_tmp) <= j)
                                 {
                                     continue;
                                 }
