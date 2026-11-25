@@ -1951,6 +1951,13 @@ static int _python_ibm_db_parse_options(PyObject *options, int type, void *handl
     LogMsg(INFO, messageStr);
     if (!NIL_P(options))
     {
+        if (!PyDict_Check(options))
+        {
+            LogMsg(EXCEPTION, "options Parameter must be of type dictionary");
+            PyErr_SetString(PyExc_Exception, "options Parameter must be of type dictionary");
+            LogMsg(INFO, "exit _python_ibm_db_parse_options()");
+            return SQL_ERROR;
+        }
         keys = PyDict_Keys(options);
         numOpts = PyList_Size(keys);
         snprintf(messageStr, sizeof(messageStr), "Number of options: %d", numOpts);
@@ -5008,7 +5015,7 @@ static int _python_ibm_db_createdb(conn_handle *conn_res, PyObject *dbNameObj, P
         if (!NIL_P(modeObj))
         {
             modeObj = PyUnicode_FromObject(modeObj);
-            if (codesetObj != NULL && codesetObj != Py_None)
+            if (modeObj != NULL && modeObj != Py_None)
             {
                 mode = getUnicodeDataAsSQLWCHAR(modeObj, &isNewBuffer, NULL);
                 if (mode == NULL)
@@ -5252,15 +5259,22 @@ static int _python_ibm_db_dropdb(conn_handle *conn_res, PyObject *dbNameObj, int
     }
 }
 
-static void _python_ibm_db_debug(PyObject *self, PyObject *args)
+static int _python_ibm_db_debug(PyObject *self, PyObject *args)
 {
     PyObject *arg = NULL;
-    debug_mode = 0; // 0 means false by default
-    fileName = NULL;
+    const char *name = NULL;
+    char *prevName = fileName;
+    char *newName = NULL;
 
     if (!PyArg_ParseTuple(args, "O", &arg))
     {
+        return -1;
     }
+
+    /* LogMsg() can run without the GIL, so a replaced file name is kept
+     * rather than freed: another thread may still be reading it. */
+    debug_mode = 0; // 0 means false by default
+    fileName = NULL;
 
     // Check if the argument is a boolean
     if (PyBool_Check(arg))
@@ -5270,17 +5284,34 @@ static void _python_ibm_db_debug(PyObject *self, PyObject *args)
     // Check if the argument is a string
     else if (PyUnicode_Check(arg))
     {
-        debug_mode = 1; // Enable debug mode
-        fileName = PyUnicode_AsUTF8(arg);
-        if (fileName == NULL)
+        name = PyUnicode_AsUTF8(arg);
+        if (name == NULL)
         {
-            PyErr_SetString(PyExc_TypeError, "file name must be a valid string");
+            return -1;
         }
+        /* Keep a copy: the argument's UTF-8 buffer goes away with it */
+        if (prevName != NULL && strcmp(prevName, name) == 0)
+        {
+            newName = prevName;
+        }
+        else
+        {
+            newName = PyMem_Malloc(strlen(name) + 1);
+            if (newName == NULL)
+            {
+                PyErr_NoMemory();
+                return -1;
+            }
+            strcpy(newName, name);
+        }
+        fileName = newName;
+        debug_mode = 1; // Enable debug mode
         // Open the file and do debugging
         FILE *log_file = fopen(fileName, "w");
         if (log_file == NULL)
         {
             PyErr_SetString(PyExc_IOError, "Failed to open the log file");
+            return -1;
         }
         else
         {
@@ -5290,7 +5321,9 @@ static void _python_ibm_db_debug(PyObject *self, PyObject *args)
     else
     {
         PyErr_SetString(PyExc_TypeError, "argument must be a boolean or a string");
+        return -1;
     }
+    return 0;
 }
 
 /*!# ibm_db.createdb
@@ -16946,6 +16979,14 @@ static PyObject *_python_ibm_db_bind_fetch_helper(PyObject *args, int op)
                 LogMsg(ERROR, messageStr);
                 return NULL;
             }
+            if (key == NULL)
+            {
+                snprintf(messageStr, sizeof(messageStr), "Error: Failed to decode the name of column %d", column_number);
+                LogMsg(ERROR, messageStr);
+                Py_DECREF(value);
+                Py_DECREF(return_value);
+                return NULL;
+            }
             snprintf(messageStr, sizeof(messageStr), "Fetching column %d as key-value pair", column_number);
             LogMsg(DEBUG, messageStr);
             PyDict_SetItem(return_value, key, value);
@@ -19827,6 +19868,12 @@ static PyObject *ibm_db_get_option(PyObject *self, PyObject *args)
         }
         else
         {
+            if (!PyObject_TypeCheck(conn_or_stmt, &stmt_handleType))
+            {
+                LogMsg(ERROR, "Supplied statement object parameter is invalid");
+                PyErr_SetString(PyExc_Exception, "Supplied statement object parameter is invalid");
+                return NULL;
+            }
             stmt_res = (stmt_handle *)conn_or_stmt;
             snprintf(messageStr, sizeof(messageStr), "Statement handle is valid. stmt_res: %p", (void *)stmt_res);
             LogMsg(DEBUG, messageStr);
@@ -20680,6 +20727,12 @@ static PyObject *ibm_db_callproc(PyObject *self, PyObject *args)
             snprintf(messageStr, sizeof(messageStr), "Connection handle is valid. conn_res: %p", (void *)conn_res);
             LogMsg(DEBUG, messageStr);
         }
+        if (!PyUnicode_Check(pyprocName))
+        {
+            LogMsg(ERROR, "Procedure name must be a string");
+            PyErr_SetString(PyExc_Exception, "Procedure name must be a string");
+            return NULL;
+        }
         if (StringObj_Size(pyprocName) == 0)
         {
             LogMsg(ERROR, "Empty Procedure Name");
@@ -21328,7 +21381,10 @@ static int _python_get_variable_type(PyObject *variable_value)
 static PyObject *ibm_db_debug(PyObject *self, PyObject *args)
 {
     LogMsg(INFO, "entry debug()");
-    _python_ibm_db_debug(self, args);
+    if (_python_ibm_db_debug(self, args) != 0)
+    {
+        return NULL;
+    }
     LogMsg(INFO, "exit debug()");
     Py_RETURN_NONE;
 }
@@ -22765,6 +22821,14 @@ static PyObject *ibm_db_connect_coordinated(PyObject *self, PyObject *args)
     databaseObj = PyUnicode_FromObject(databaseObj);
     uidObj = PyUnicode_FromObject(uidObj);
     passwordObj = PyUnicode_FromObject(passwordObj);
+    /* A database that is not a string is reported further down */
+    if (databaseObj != NULL && (uidObj == NULL || passwordObj == NULL))
+    {
+        Py_DECREF(databaseObj);
+        Py_XDECREF(uidObj);
+        Py_XDECREF(passwordObj);
+        return NULL;
+    }
 
     /* Allocate conn_handle */
     conn_res = PyObject_NEW(conn_handle, &conn_handleType);
