@@ -887,6 +887,11 @@ static void _python_ibm_db_free_result_struct(stmt_handle *handle)
                 case SQL_NUMERIC:
                 case SQL_XML:
                 case SQL_DECFLOAT:
+                case SQL_BINARY:
+#ifndef PASE /* i5/OS SQL_LONGVARBINARY is SQL_VARBINARY */
+                case SQL_LONGVARBINARY:
+#endif /* PASE */
+                case SQL_VARBINARY:
                     if (handle->row_data[i].data.str_val != NULL)
                     {
                         snprintf(messageStr, sizeof(messageStr), "Freeing row_data[%d].data.str_val=%p", i, handle->row_data[i].data.str_val);
@@ -998,6 +1003,7 @@ static stmt_handle *_ibm_db_new_stmt_struct(conn_handle *conn_res)
 
     /* Initialize stmt resource so parsing assigns updated options if needed */
     stmt_res->hdbc = conn_res->hdbc;
+    stmt_res->hstmt = -1;
     stmt_res->conn_res = conn_res;
     Py_INCREF(conn_res);
     stmt_res->s_bin_mode = conn_res->c_bin_mode;
@@ -3603,6 +3609,10 @@ cleanup_attrs:
             case SQL_VARGRAPHIC: case SQL_LONGVARGRAPHIC:
             case SQL_BIGINT: case SQL_DECIMAL: case SQL_NUMERIC:
             case SQL_XML: case SQL_DECFLOAT:
+            case SQL_BINARY: case SQL_VARBINARY:
+#ifndef PASE /* i5/OS SQL_LONGVARBINARY is SQL_VARBINARY */
+            case SQL_LONGVARBINARY:
+#endif /* PASE */
                 if (stmt_res->row_data[i].data.str_val != NULL) { PyMem_Del(stmt_res->row_data[i].data.str_val); stmt_res->row_data[i].data.str_val = NULL; }
                 if (stmt_res->row_data[i].data.w_val != NULL) { PyMem_Del(stmt_res->row_data[i].data.w_val); stmt_res->row_data[i].data.w_val = NULL; }
                 break;
@@ -4220,6 +4230,8 @@ static PyObject *getSQLWCharAsPyUnicodeObject(SQLWCHAR *sqlwcharData, int sqlwch
     snprintf(messageStr, sizeof(messageStr), "sysmodule obtained: %p, maxuni obtained: %p, maxuniValue: %ld",
              (void *)sysmodule, (void *)maxuni, maxuniValue);
     LogMsg(DEBUG, messageStr);
+    Py_XDECREF(maxuni);
+    Py_XDECREF(sysmodule);
 
     if (maxuniValue <= 65536)
     {
@@ -9937,10 +9949,7 @@ static PyObject *_python_ibm_db_prepare_helper(conn_handle *conn_res, PyObject *
         sprintf(error, "Statement Prepare Failed: %s", IBM_DB_G(__python_stmt_err_msg));
         LogMsg(ERROR, error);
         Py_XDECREF(py_stmt);
-        if (rc == OPTION_STMT_DRIVER_ERROR)
-        {
-            Py_DECREF(stmt_res);
-        }
+        Py_DECREF(stmt_res);
         return NULL;
     }
     Py_XDECREF(py_stmt);
@@ -10321,6 +10330,11 @@ static int _python_ibm_db_bind_data(stmt_handle *stmt_res, param_node *curr, PyO
 #if PY_MAJOR_VERSION >= 3
                 PyObject *tempobj2 = NULL;
 #endif
+                if (curr->svalue != NULL)
+                {
+                    PyMem_Del(curr->svalue);
+                    curr->svalue = NULL;
+                }
                 tempobj = PyObject_Str(bind_data);
 #if PY_MAJOR_VERSION >= 3
                 tempobj2 = PyUnicode_AsASCIIString(tempobj);
@@ -12204,6 +12218,11 @@ static int _python_ibm_db_bind_data(stmt_handle *stmt_res, param_node *curr, PyO
         }
         else
         {
+            if (curr->date_value != NULL)
+            {
+                PyMem_Del(curr->date_value);
+                curr->date_value = NULL;
+            }
             curr->date_value = ALLOC(DATE_STRUCT);
             curr->date_value->year = PyDateTime_GET_YEAR(bind_data);
             curr->date_value->month = PyDateTime_GET_MONTH(bind_data);
@@ -12280,6 +12299,11 @@ static int _python_ibm_db_bind_data(stmt_handle *stmt_res, param_node *curr, PyO
         }
         else
         {
+            if (curr->time_value != NULL)
+            {
+                PyMem_Del(curr->time_value);
+                curr->time_value = NULL;
+            }
             curr->time_value = ALLOC(TIME_STRUCT);
             curr->time_value->hour = PyDateTime_TIME_GET_HOUR(bind_data);
             curr->time_value->minute = PyDateTime_TIME_GET_MINUTE(bind_data);
@@ -12364,6 +12388,11 @@ static int _python_ibm_db_bind_data(stmt_handle *stmt_res, param_node *curr, PyO
         }
         else
         {
+            if (curr->ts_value != NULL)
+            {
+                PyMem_Del(curr->ts_value);
+                curr->ts_value = NULL;
+            }
             curr->ts_value = ALLOC(TIMESTAMP_STRUCT);
             curr->ts_value->year = PyDateTime_GET_YEAR(bind_data);
             curr->ts_value->month = PyDateTime_GET_MONTH(bind_data);
@@ -20249,7 +20278,11 @@ static PyObject *ibm_db_execute_many(PyObject *self, PyObject *args)
         Py_END_ALLOW_THREADS;
 
         _python_ibm_db_clear_stmt_err_cache();
-        stmt_res->head_cache_list = NULL;
+        /* Drop the parameter bindings before freeing the buffers they point to */
+        Py_BEGIN_ALLOW_THREADS;
+        SQLFreeStmt((SQLHSTMT)stmt_res->hstmt, SQL_RESET_PARAMS);
+        Py_END_ALLOW_THREADS;
+        _python_ibm_db_clear_param_cache(stmt_res);
         stmt_res->current_node = NULL;
 
         /* Bind parameters */
