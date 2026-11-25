@@ -11103,38 +11103,60 @@ static int _python_ibm_db_bind_data(stmt_handle *stmt_res, param_node *curr, PyO
                     LogMsg(DEBUG, messageStr);
                 }
             }
-            else if (param_length <= curr->param_size)
+            else if (param_length <= curr->param_size ||
+                     ((curr->param_type == SQL_PARAM_OUTPUT || curr->param_type == SQL_PARAM_INPUT_OUTPUT) &&
+                      curr->ivalue > (SQLUINTEGER)param_length))
             {
+                /* For OUTPUT and INPUT_OUTPUT parameters, curr->ivalue is the
+                 * BufferLength passed to SQLBindParameter, and the driver may write
+                 * that many bytes, so the buffer must be at least that large. */
                 SQLUINTEGER col_wchars = curr->param_size;
-                if (col_wchars == 0 || col_wchars > 1048576U)
+                size_t copy_bytes = param_length;
+                if (curr->data_type != SQL_BLOB && curr->data_type != SQL_BINARY &&
+                    curr->data_type != SQL_VARBINARY
+#ifndef PASE
+                    && curr->data_type != SQL_LONGVARBINARY
+#endif
+                    )
+                {
+                    copy_bytes += sizeof(SQLWCHAR);
+                }
+                int col_suspicious = (col_wchars == 0 || col_wchars > 1048576U);
+                /* An explicit size is the output capacity the caller asked for */
+                int size_requested = (curr->param_type == SQL_PARAM_OUTPUT || curr->param_type == SQL_PARAM_INPUT_OUTPUT) &&
+                                     curr->size != 0 && curr->ivalue > copy_bytes;
+                if (col_suspicious && !size_requested)
                 {
                     snprintf(messageStr, sizeof(messageStr), "Skipping wchar buffer resize for suspicious column size: %u", col_wchars);
                     LogMsg(DEBUG, messageStr);
+                    if ((curr->param_type == SQL_PARAM_OUTPUT || curr->param_type == SQL_PARAM_INPUT_OUTPUT) &&
+                        curr->ivalue > copy_bytes)
+                    {
+                        curr->ivalue = (SQLUINTEGER)copy_bytes;
+                        snprintf(messageStr, sizeof(messageStr), "Reduced ivalue to the bound buffer size: %u", curr->ivalue);
+                        LogMsg(DEBUG, messageStr);
+                    }
                 }
                 else
                 {
-                    SQLWCHAR *tmp = (SQLWCHAR *)ALLOC_N(SQLWCHAR, col_wchars + 1);
+                    size_t alloc_bytes = col_suspicious ? 0 : (col_wchars + 1) * sizeof(SQLWCHAR);
+                    if ((curr->param_type == SQL_PARAM_OUTPUT || curr->param_type == SQL_PARAM_INPUT_OUTPUT) &&
+                        (size_t)curr->ivalue + sizeof(SQLWCHAR) > alloc_bytes)
+                    {
+                        alloc_bytes = (size_t)curr->ivalue + sizeof(SQLWCHAR);
+                    }
+                    SQLWCHAR *tmp = (SQLWCHAR *)ALLOC_N(char, alloc_bytes);
                     if (tmp == NULL)
                     {
                         LogMsg(ERROR, "Failed to allocate resized buffer for parameter binding");
                         PyErr_SetString(PyExc_MemoryError, "Failed to allocate resized buffer for parameter binding");
                         return SQL_ERROR;
                     }
-                    memset(tmp, 0, (col_wchars + 1) * sizeof(SQLWCHAR));
-                    size_t copy_bytes = param_length;
-                    if (curr->data_type != SQL_BLOB && curr->data_type != SQL_BINARY &&
-                        curr->data_type != SQL_VARBINARY
-#ifndef PASE
-                        && curr->data_type != SQL_LONGVARBINARY
-#endif
-                        )
-                    {
-                        copy_bytes += sizeof(SQLWCHAR);
-                    }
+                    memset(tmp, 0, alloc_bytes);
                     memcpy(tmp, curr->uvalue, copy_bytes);
                     PyMem_Del(curr->uvalue);
                     curr->uvalue = tmp;
-                    snprintf(messageStr, sizeof(messageStr), "Copied uvalue to new buffer with size adjustment, tmp=%p, param_length=%d, col_wchars=%u", (void *)tmp, param_length, col_wchars);
+                    snprintf(messageStr, sizeof(messageStr), "Copied uvalue to new buffer with size adjustment, tmp=%p, param_length=%d, col_wchars=%u, alloc_bytes=%zu", (void *)tmp, param_length, col_wchars, alloc_bytes);
                     LogMsg(DEBUG, messageStr);
                 }
             }
@@ -20631,7 +20653,27 @@ static PyObject *ibm_db_callproc(PyObject *self, PyObject *args)
                             }
                             else if (!NIL_P(tmp_curr->uvalue))
                             {
-                                PyObject *unicode_value = getSQLWCharAsPyUnicodeObject(tmp_curr->uvalue, tmp_curr->bind_indicator);
+                                /* After truncation the indicator gives the full length;
+                                 * decode only what the driver wrote into the buffer:
+                                 * BufferLength bytes for binary data, less the
+                                 * terminator for character data. */
+                                SQLINTEGER out_len = tmp_curr->bind_indicator;
+                                SQLUINTEGER out_max = tmp_curr->ivalue;
+                                if (tmp_curr->data_type != SQL_BLOB && tmp_curr->data_type != SQL_BINARY &&
+                                    tmp_curr->data_type != SQL_VARBINARY
+#ifndef PASE
+                                    && tmp_curr->data_type != SQL_LONGVARBINARY
+#endif
+                                    )
+                                {
+                                    /* whole SQLWCHAR units, less the terminator */
+                                    out_max = (out_max / sizeof(SQLWCHAR) > 0) ? (out_max / sizeof(SQLWCHAR) - 1) * sizeof(SQLWCHAR) : 0;
+                                }
+                                if (out_len > 0 && (SQLUINTEGER)out_len > out_max)
+                                {
+                                    out_len = (SQLINTEGER)out_max;
+                                }
+                                PyObject *unicode_value = getSQLWCharAsPyUnicodeObject(tmp_curr->uvalue, out_len);
                                 if (unicode_value == NULL)
                                 {
                                     LogMsg(ERROR, "Unicode conversion failed for OUT/INOUT parameter");
@@ -21753,6 +21795,13 @@ static PyObject* ibm_db_fetch_callproc(PyObject* self, PyObject* args)
                     if (curr->uvalue) {
                         LogMsg(DEBUG, "Processing SQL_CHAR scalar parameter using uvalue");
                         SQLLEN ind_len = (curr->bind_indicator > 0) ? curr->bind_indicator : curr->ivalue;
+                        /* Truncated output: the driver wrote whole SQLWCHAR units
+                         * up to BufferLength, less the terminator */
+                        SQLULEN wchar_max = (curr->ivalue / sizeof(SQLWCHAR) > 0) ?
+                            (curr->ivalue / sizeof(SQLWCHAR) - 1) * sizeof(SQLWCHAR) : 0;
+                        if (curr->bind_indicator > 0 && (SQLULEN)curr->bind_indicator > wchar_max) {
+                            ind_len = wchar_max;
+                        }
                         snprintf(messageStr, sizeof(messageStr),"Scalar fetch: ind_len=%ld, curr->uvalue=%p, param_size=%d",
                             (long)ind_len, (void*)curr->uvalue, curr->param_size);
                         LogMsg(DEBUG, messageStr);
@@ -21781,6 +21830,11 @@ static PyObject* ibm_db_fetch_callproc(PyObject* self, PyObject* args)
                     else if (curr->svalue) {
                         LogMsg(DEBUG, "Processing SQL_CHAR scalar parameter using svalue");
                         SQLLEN sval_len = (curr->bind_indicator > 0) ? curr->bind_indicator : curr->ivalue;
+                        /* Truncated output: the driver wrote up to BufferLength,
+                         * less the terminator */
+                        if (curr->bind_indicator > 0 && curr->ivalue > 0 && (SQLULEN)sval_len >= curr->ivalue) {
+                            sval_len = curr->ivalue - 1;
+                        }
                         /* svalue path means data was bound as bytes (PYTHON_STRING) â€” return bytes */
                         pyVal = PyBytes_FromStringAndSize(curr->svalue, sval_len);
                     }
@@ -21800,6 +21854,13 @@ static PyObject* ibm_db_fetch_callproc(PyObject* self, PyObject* args)
                            len++;
                         }
                         actual_len = (curr->bind_indicator && curr->bind_indicator > 0) ? curr->bind_indicator : len * sizeof(SQLWCHAR);
+                        /* Truncated output: the driver wrote whole SQLWCHAR units
+                         * up to BufferLength, less the terminator */
+                        SQLULEN wchar_max = (curr->ivalue / sizeof(SQLWCHAR) > 0) ?
+                            (curr->ivalue / sizeof(SQLWCHAR) - 1) * sizeof(SQLWCHAR) : 0;
+                        if (curr->bind_indicator > 0 && (SQLULEN)actual_len > wchar_max) {
+                            actual_len = wchar_max;
+                        }
                         PyObject *tmp = PyUnicode_DecodeUTF16((const char *)elem_ptr, actual_len, "strict", NULL);
                         if (tmp) {
                             pyVal = tmp;
@@ -21825,6 +21886,10 @@ static PyObject* ibm_db_fetch_callproc(PyObject* self, PyObject* args)
                 case SQL_BINARY:
                 case SQL_VARBINARY:{
                     SQLLEN bin_len = (curr->bind_indicator > 0) ? curr->bind_indicator : curr->ivalue;
+                    /* Truncated output: the driver wrote up to BufferLength */
+                    if (bin_len > (SQLLEN)curr->ivalue) {
+                        bin_len = curr->ivalue;
+                    }
                     if (curr->uvalue) {
                         LogMsg(DEBUG, "Processing SQL_LONGVARBINARY/SQL_BINARY/SQL_VARBINARY scalar parameter using uvalue");
                         pyVal = PyBytes_FromStringAndSize((char *)curr->uvalue, bin_len);
@@ -21845,6 +21910,10 @@ static PyObject* ibm_db_fetch_callproc(PyObject* self, PyObject* args)
                         ind_len = curr->bind_indicator;
                     else
                         ind_len = curr->ivalue;
+                    /* Truncated output: the driver wrote up to BufferLength */
+                    if (ind_len > (SQLLEN)curr->ivalue) {
+                        ind_len = curr->ivalue;
+                    }
                     if (curr->uvalue) {
                         LogMsg(DEBUG, "Processing SQL_BLOB scalar parameter using uvalue (raw bytes)");
                         char *elem_ptr = (char *)curr->uvalue;
@@ -21861,15 +21930,25 @@ static PyObject* ibm_db_fetch_callproc(PyObject* self, PyObject* args)
                 case SQL_DBCLOB:
                 case SQL_CLOB: {
                     SQLLEN ind_len;
+                    int from_indicator = 1;
                     if (curr->bind_indicator_array && curr->bind_indicator_array[0] > 0)
                         ind_len = curr->bind_indicator_array[0];
                     else if (curr->bind_indicator > 0)
                         ind_len = curr->bind_indicator;
-                    else
+                    else {
                         ind_len = curr->ivalue;
+                        from_indicator = 0;
+                    }
                     if (curr->uvalue) {
                         LogMsg(DEBUG, "Processing SQL_CLOB scalar parameter using uvalue");
                         SQLWCHAR *elem_ptr = curr->uvalue;
+                        /* Truncated output: the driver wrote whole SQLWCHAR units
+                         * up to BufferLength, less the terminator */
+                        SQLULEN wchar_max = (curr->ivalue / sizeof(SQLWCHAR) > 0) ?
+                            (curr->ivalue / sizeof(SQLWCHAR) - 1) * sizeof(SQLWCHAR) : 0;
+                        if (from_indicator && (SQLULEN)ind_len > wchar_max) {
+                            ind_len = wchar_max;
+                        }
                         /* ind_len is in bytes; pass directly to getSQLWCharAsPyUnicodeObject */
                         pyVal = getSQLWCharAsPyUnicodeObject(elem_ptr, ind_len);
                         if (!pyVal) {
@@ -21884,6 +21963,11 @@ static PyObject* ibm_db_fetch_callproc(PyObject* self, PyObject* args)
                         }
                     } else if (curr->svalue) {
                         LogMsg(DEBUG, "Processing SQL_CLOB scalar parameter using svalue");
+                        /* Truncated output: the driver wrote up to BufferLength,
+                         * less the terminator */
+                        if (from_indicator && curr->ivalue > 0 && (SQLULEN)ind_len >= curr->ivalue) {
+                            ind_len = curr->ivalue - 1;
+                        }
                         /* svalue path means data was bound as bytes (PYTHON_STRING) â€” return bytes */
                         pyVal = PyBytes_FromStringAndSize(curr->svalue, ind_len);
                     }
@@ -21931,6 +22015,13 @@ static PyObject* ibm_db_fetch_callproc(PyObject* self, PyObject* args)
                         /* Data was bound through UNICODE/WCHAR path â€” decode to UTF-8 string */
                         LogMsg(DEBUG, "Processing SQL_DECIMAL scalar using uvalue (WCHAR path)");
                         SQLLEN ind_len = (curr->bind_indicator > 0) ? curr->bind_indicator : curr->ivalue;
+                        /* Truncated output: the driver wrote whole SQLWCHAR units
+                         * up to BufferLength, less the terminator */
+                        SQLULEN wchar_max = (curr->ivalue / sizeof(SQLWCHAR) > 0) ?
+                            (curr->ivalue / sizeof(SQLWCHAR) - 1) * sizeof(SQLWCHAR) : 0;
+                        if (curr->bind_indicator > 0 && (SQLULEN)curr->bind_indicator > wchar_max) {
+                            ind_len = wchar_max;
+                        }
                         PyObject *pyStr = getSQLWCharAsPyUnicodeObject(curr->uvalue, ind_len);
                         if (pyStr) {
                             const char *utf8 = PyUnicode_AsUTF8(pyStr);
