@@ -3140,6 +3140,19 @@ static PyObject *_python_ibm_db_build_row_from_rowset(
         else
         {
             base_ptr = (char *)bufs[col].data + (row_idx * bufs[col].elem_size);
+            /* After truncation the indicator gives the full length; decode
+             * only what the driver wrote into this row's slot, less the
+             * terminator for character data. */
+            if (out_length > 0)
+            {
+                SQLLEN max_length = bufs[col].elem_size;
+                if (bufs[col].ctype == SQL_C_WCHAR)
+                    max_length -= sizeof(SQLWCHAR);
+                else if (bufs[col].ctype == SQL_C_CHAR)
+                    max_length -= 1;
+                if (out_length > max_length)
+                    out_length = max_length;
+            }
             switch (column_type)
             {
             case SQL_CHAR:
@@ -15810,6 +15823,9 @@ static PyObject *ibm_db_result(PyObject *self, PyObject *args)
             // as it treats 00 in 2 bytes for each char as NULL
             else
             {
+                /* Truncated: decode only the buffer, less the terminator */
+                if (out_length > (SQLINTEGER)(in_length * sizeof(wchar_t) - sizeof(SQLWCHAR)))
+                    out_length = in_length * sizeof(wchar_t) - sizeof(SQLWCHAR);
                 return_value = getSQLWCharAsPyUnicodeObject(out_ptr, out_length);
                 if (return_value != NULL)
                 {
@@ -16565,6 +16581,9 @@ static PyObject *_python_ibm_db_bind_fetch_helper(PyObject *args, int op)
                 if (stmt_res->s_use_wchar == WCHAR_NO)
                 {
                     tmp_length = stmt_res->column_info[column_number].size;
+                    /* Truncated: the buffer holds tmp_length bytes plus the terminator */
+                    if (out_length > tmp_length)
+                        out_length = tmp_length;
                     value = PyBytes_FromStringAndSize((char *)row_data->str_val, out_length);
                     snprintf(messageStr, sizeof(messageStr), "Column data converted to bytes, with value: %p", (void *)value);
                     LogMsg(DEBUG, messageStr);
@@ -16576,6 +16595,9 @@ static PyObject *_python_ibm_db_bind_fetch_helper(PyObject *args, int op)
             case SQL_VARGRAPHIC:
             case SQL_LONGVARGRAPHIC:
                 tmp_length = stmt_res->column_info[column_number].size;
+                /* Truncated: the buffer holds tmp_length SQLWCHARs plus the terminator */
+                if (out_length > (SQLINTEGER)(tmp_length * sizeof(SQLWCHAR)))
+                    out_length = tmp_length * sizeof(SQLWCHAR);
                 value = getSQLWCharAsPyUnicodeObject(row_data->w_val, out_length);
                 snprintf(messageStr, sizeof(messageStr), "Column data converted to unicode, with value: %p", (void *)value);
                 LogMsg(DEBUG, messageStr);
@@ -16601,7 +16623,7 @@ static PyObject *_python_ibm_db_bind_fetch_helper(PyObject *args, int op)
                 /*  _python_ibm_db_get_data null terminates all output. */
                 LogMsg(DEBUG, "Fetching data for column");
                 rc = _python_ibm_db_get_data(stmt_res, column_number + 1, SQL_C_WCHAR, wout_ptr,
-                                             (tmp_length * sizeof(SQLWCHAR) + 1), &out_length);
+                                             ((tmp_length + 1) * sizeof(SQLWCHAR)), &out_length);
                 snprintf(messageStr, sizeof(messageStr), "Fetch result for column %d: rc=%d, out_length=%d", column_number, rc, out_length);
                 LogMsg(DEBUG, messageStr);
                 if (rc == SQL_ERROR)
@@ -16615,6 +16637,9 @@ static PyObject *_python_ibm_db_bind_fetch_helper(PyObject *args, int op)
                 }
                 else
                 {
+                    /* Truncated: the buffer holds tmp_length SQLWCHARs plus the terminator */
+                    if (out_length > (SQLINTEGER)(tmp_length * sizeof(SQLWCHAR)))
+                        out_length = tmp_length * sizeof(SQLWCHAR);
                     value = getSQLWCharAsPyUnicodeObject(wout_ptr, out_length);
                     LogMsg(DEBUG, "Column data converted to unicode after fetch");
                 }
@@ -16628,6 +16653,14 @@ static PyObject *_python_ibm_db_bind_fetch_helper(PyObject *args, int op)
             case SQL_DECIMAL:
             case SQL_NUMERIC:
             case SQL_DECFLOAT:
+                /* Truncated: decode only the buffer bound for this column, less the terminator */
+                if (column_type == SQL_DECFLOAT)
+                    tmp_length = MAX_DECFLOAT_LENGTH - 1;
+                else
+                    tmp_length = stmt_res->column_info[column_number].size +
+                                 stmt_res->column_info[column_number].scale + 2;
+                if (out_length > tmp_length)
+                    out_length = tmp_length;
                 value = StringOBJ_FromASCIIAndSize((char *)row_data->str_val, out_length);
                 LogMsg(DEBUG, "Column data converted to decimal");
                 break;
@@ -16727,6 +16760,15 @@ static PyObject *_python_ibm_db_bind_fetch_helper(PyObject *args, int op)
                 }
                 else
                 {
+                    /* Truncated: CONVERT binds 2 * size characters plus the
+                     * terminator, otherwise size + 1 bytes of raw data */
+                    tmp_length = stmt_res->column_info[column_number].size;
+                    if (stmt_res->s_bin_mode == CONVERT)
+                        tmp_length = 2 * tmp_length;
+                    else
+                        tmp_length = tmp_length + 1;
+                    if (out_length > tmp_length)
+                        out_length = tmp_length;
                     value = PyBytes_FromStringAndSize((char *)row_data->str_val, out_length);
                 }
                 snprintf(messageStr, sizeof(messageStr), "SQL_BINARY/SQL_VARBINARY: value size=%d", out_length);
