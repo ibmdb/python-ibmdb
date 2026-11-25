@@ -20896,7 +20896,11 @@ static PyObject *ibm_db_check_function_support(PyObject *self, PyObject *args)
     PyObject *py_funtion_id = NULL;
     int funtion_id = 0;
     conn_handle *conn_res = NULL;
-    int supported = 0;
+    /* SQLGetFunctions fills SQL_API_ODBC3_ALL_FUNCTIONS_SIZE SQLUSMALLINTs for
+     * SQL_API_ODBC3_ALL_FUNCTIONS, and 100 for SQL_API_ALL_FUNCTIONS. */
+    SQLUSMALLINT supported[SQL_API_ODBC3_ALL_FUNCTIONS_SIZE] = {0};
+    int is_supported = 0;
+    int i = 0;
     int rc = 0;
 
     if (!PyArg_ParseTuple(args, "OO", &py_conn_res, &py_funtion_id))
@@ -20944,10 +20948,25 @@ static PyObject *ibm_db_check_function_support(PyObject *self, PyObject *args)
         }
 
         Py_BEGIN_ALLOW_THREADS;
-        rc = SQLGetFunctions(conn_res->hdbc, (SQLUSMALLINT)funtion_id, (SQLUSMALLINT *)&supported);
+        rc = SQLGetFunctions(conn_res->hdbc, (SQLUSMALLINT)funtion_id, supported);
         Py_END_ALLOW_THREADS;
+        if (funtion_id == SQL_API_ALL_FUNCTIONS || funtion_id == SQL_API_ODBC3_ALL_FUNCTIONS)
+        {
+            for (i = 0; i < SQL_API_ODBC3_ALL_FUNCTIONS_SIZE; i++)
+            {
+                if (supported[i] != 0)
+                {
+                    is_supported = 1;
+                    break;
+                }
+            }
+        }
+        else
+        {
+            is_supported = (supported[0] == SQL_TRUE);
+        }
         snprintf(messageStr, sizeof(messageStr), "Called SQLGetFunctions with parameters: ConnectionHandle=%p, FunctionID=%d, and returned rc=%d, supported=%d",
-                 conn_res->hdbc, funtion_id, rc, supported);
+                 conn_res->hdbc, funtion_id, rc, is_supported);
         LogMsg(DEBUG, messageStr);
         if (rc == SQL_ERROR)
         {
@@ -20956,7 +20975,7 @@ static PyObject *ibm_db_check_function_support(PyObject *self, PyObject *args)
         }
         else
         {
-            if (supported == SQL_TRUE)
+            if (is_supported)
             {
                 LogMsg(INFO, "exit check_function_support()");
                 Py_RETURN_TRUE;
