@@ -33,8 +33,10 @@ class IbmDbTestFunctions(unittest.TestCase):
     def capture(self, func):
         buffer = StringIO()
         sys.stdout = buffer
-        func()
-        sys.stdout = sys.__stdout__
+        try:
+            func()
+        finally:
+            sys.stdout = sys.__stdout__
         # str() ensures not Unicode object on Python 2
         var = str(buffer.getvalue())
         var = var.replace('\n', '').replace('\r', '')

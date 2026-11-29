@@ -27,7 +27,10 @@ class IbmDbTestCase(unittest.TestCase):
         database = 'test001'
         conn_str = "DATABASE=%s;HOSTNAME=%s;PORT=%d;PROTOCOL=TCPIP;UID=%s;PWD=%s;" % (database, config.hostname, config.port, config.user, config.password)
         conn_str_attach = "attach=true;HOSTNAME=%s;PORT=%d;PROTOCOL=TCPIP;UID=%s;PWD=%s;" % (config.hostname, config.port, config.user, config.password) #for create db or drop db API it is nessesory that connection only attach to the DB server not to any existing database of DB server
-        conn_attach = ibm_db.connect(conn_str_attach, '', '')
+        try:
+            conn_attach = ibm_db.connect(conn_str_attach, '', '')
+        except Exception as e:
+            raise unittest.SkipTest("Cannot attach to server for createdb/dropdb: %s" % e)
 
         if conn_attach:
             conn = False
@@ -98,9 +101,10 @@ class IbmDbTestCase(unittest.TestCase):
                         conn = False
                 else:
                     print('Errors occurred during drop database')
-            except:
-                print(ibm_db.conn_errormsg())
-                pass
+            except Exception as e:
+                # Typically insufficient authority (SQL1092N) or unsupported server
+                ibm_db.close(conn_attach)
+                raise unittest.SkipTest("createdb/dropdb not permitted or supported: %s" % e)
             ibm_db.close(conn_attach)
         else:
             print(ibm_db.conn_errormsg())

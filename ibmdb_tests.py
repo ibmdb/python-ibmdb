@@ -18,6 +18,17 @@ _HTML_RUNNER = False
 
 try:
     import HtmlTestRunner
+    from HtmlTestRunner.result import HtmlTestResult
+    if not hasattr(HtmlTestResult, '_count_relevant_tb_levels'):
+        # Removed from unittest in Python 3.12+; HtmlTestRunner still calls it
+        # and would otherwise crash the whole run on the first failure/error.
+        def _count_relevant_tb_levels(self, tb):
+            length = 0
+            while tb and self._is_relevant_tb_level(tb):
+                length += 1
+                tb = tb.tb_next
+            return length
+        HtmlTestResult._count_relevant_tb_levels = _count_relevant_tb_levels
     _HTML_RUNNER = True
 except ImportError as e:
     print("HtmlTestRunner Package not found .. Running with normal unit test runs")

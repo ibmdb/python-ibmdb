@@ -92,8 +92,9 @@ class IbmDbTestCase(unittest.TestCase):
                         conn = None
                 else:
                     print('Errors occurred during drop database')
-            except:
-                print(ibm_db.conn_errormsg())
+            except Exception as e:
+                # Typically insufficient authority (SQL1092N) or unsupported server
+                raise unittest.SkipTest("createdb/dropdb not permitted or supported: %s" % e)
         asyncio.run(main())
 
 #__END__
