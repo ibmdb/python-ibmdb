@@ -5,6 +5,7 @@
 #
 
 from __future__ import print_function
+import os
 import sys
 import unittest
 import ibm_db
@@ -14,8 +15,13 @@ from testfunctions import IbmDbTestFunctions
 class IbmDbTestCase(unittest.TestCase):
 
     def test_045_FetchTupleBinaryData_01(self):
+        self.addCleanup(self._remove_output_file)
         obj = IbmDbTestFunctions()
         obj.assert_expect(self.run_test_045)
+
+    def _remove_output_file(self):
+        if os.path.exists("ibm_db_tests/pic1_out.jpg"):
+            os.remove("ibm_db_tests/pic1_out.jpg")
 
     def run_test_045(self):
         conn = ibm_db.connect(config.database, config.user, config.password)

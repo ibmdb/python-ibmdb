@@ -22,7 +22,7 @@
 +--------------------------------------------------------------------------+
 */
 
-#define MODULE_RELEASE "3.3.0"
+#define MODULE_RELEASE "3.4.0"
 
 #include <Python.h>
 #include <datetime.h>

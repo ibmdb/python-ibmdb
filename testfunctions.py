@@ -76,7 +76,7 @@ class IbmDbTestFunctions(unittest.TestCase):
     # This function grabs the expected output of the current test function for LUW,
     #   located at the bottom of the current test file.
     def expected_LUW(self, fileName):
-        fileHandle = open(fileName, 'r')
+        fileHandle = open(fileName, 'r', encoding='utf-8')
         fileInput = fileHandle.read().split('#__LUW_EXPECTED__')[-1].split('#__ZOS_EXPECTED__')[0].replace('\n', '').replace('#', '')
         fileHandle.close()
         return fileInput
@@ -84,7 +84,7 @@ class IbmDbTestFunctions(unittest.TestCase):
     # This function grabs the expected output of the current test function for IDS,
     #   located at the bottom of the current test file.
     def expected_IDS(self, fileName):
-        fileHandle = open(fileName, 'r')
+        fileHandle = open(fileName, 'r', encoding='utf-8')
         fileInput = fileHandle.read().split('#__IDS_EXPECTED__')[-1].split('#__ZOS_ODBC_EXPECTED__')[0].replace('\n', '').replace('#', '')
         fileHandle.close()
         return fileInput
@@ -92,7 +92,7 @@ class IbmDbTestFunctions(unittest.TestCase):
     # This function grabs the expected output of the current test function for zOS,
     #   located at the bottom of the current test file.
     def expected_ZOS(self, fileName):
-        fileHandle = open(fileName, 'r')
+        fileHandle = open(fileName, 'r', encoding='utf-8')
         fileInput = fileHandle.read().split('#__ZOS_EXPECTED__')[-1].split('#__SYSTEMI_EXPECTED__')[0].replace('\n', '').replace('#', '')
         fileHandle.close()
         return fileInput
@@ -100,7 +100,7 @@ class IbmDbTestFunctions(unittest.TestCase):
     # This function grabs the expected output of the current test function for zOS,
     #   located at the bottom of the current test file.
     def expected_AS(self, fileName):
-        fileHandle = open(fileName, 'r')
+        fileHandle = open(fileName, 'r', encoding='utf-8')
         fileInput = fileHandle.read().split('#__SYSTEMI_EXPECTED__')[-1].split('#__IDS_EXPECTED__')[0].replace('\n', '').replace('#', '')
         fileHandle.close()
         return fileInput
@@ -109,7 +109,7 @@ class IbmDbTestFunctions(unittest.TestCase):
     # located at the bottom of the current test file.
     # Falls back to expected_ZOS if no #__ZOS_ODBC_EXPECTED__ section exists.
     def expected_ZOS_ODBC(self, fileName):
-        fileHandle = open(fileName, 'r')
+        fileHandle = open(fileName, 'r', encoding='utf-8')
         fileContent = fileHandle.read()
         fileHandle.close()
         if '#__ZOS_ODBC_EXPECTED__' in fileContent:

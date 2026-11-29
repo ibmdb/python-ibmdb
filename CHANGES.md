@@ -1,3 +1,39 @@
+2026-11-29, Version 3.4.0
+=========================
+
+ * Skip createdb/dropdb tests on attach/authority failures and fix the test runner crash on Python 3.12+ (Bimal Jha)
+
+ * ci: update GitHub Actions dependencies (#1092) (Earammak)
+
+ * Report attribute errors from set_option() correctly (#1087) (Robert P. Cope)
+
+ * Raise an error instead of crashing when fetched text cannot be decoded (#1089) (Robert P. Cope)
+
+ * Do not install data_files with build-time absolute paths from wheels (#1091) (Robert P. Cope)
+
+ * Fix reference leaks in option parsing (#1085) (Robert P. Cope)
+
+ * feat: support for OpenTelemetry W3C trace context in python ibm_db driver (#1082) (Bimal Kumar Jha)
+
+ * Fix: Add 'wheel' to build requirements in pyproject.toml (Bimal Jha)
+
+ * Fix Polaris scan issues in Unicode conversion and parameter binding (#1081) (Earammak)
+
+ * Fix TIMESTAMP(10..12) fetch performance issue(#1079) and drop Python 3.9/3.10 wheel builds (#1080) (Earammak)
+
+ * Fix memoryview parameter handling in ibm_db_dbi (#1078) (Earammak)
+
+ * Fix DECFLOAT conversion for fetch APIs (#1075) (#1076) (Earammak)
+
+ * Add Python 3.15 wheel support and resolve SPARRAY tests on zLinux/s390x (#1074) (Earammak)
+
+ * Update ASYNC_APIs_WIKI.md for zload Apis (#1072) (Earammak)
+
+ * Add logging for zLOAD support code (#1071) (Earammak)
+
+ * Add DRDA fast load (ZLOAD) support for python-ibmdb (#1069) (Earammak)
+
+
 2026-08-11, Version 3.3.0
 =========================
 

@@ -131,9 +131,19 @@ def load_tests(loader, tests, pattern):
 
     return suite
 
+def _remove_generated_files():
+    """Delete the binary input files created by _load_sync_tests."""
+    for name in ("spook.png", "pic1.jpg"):
+        path = join("ibm_db_tests", name)
+        if os.path.exists(path):
+            os.remove(path)
+
 if __name__ == '__main__':
     sys.path.insert(0, 'asyncio_testsuite')
-    if(_HTML_RUNNER):
-        unittest.main(testRunner=HtmlTestRunner.HTMLTestRunner(report_name='result',combine_reports=True))
-    else:
-        unittest.main(verbosity=3)
+    try:
+        if(_HTML_RUNNER):
+            unittest.main(testRunner=HtmlTestRunner.HTMLTestRunner(report_name='result',combine_reports=True))
+        else:
+            unittest.main(verbosity=3)
+    finally:
+        _remove_generated_files()
