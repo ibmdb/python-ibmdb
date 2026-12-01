@@ -160,6 +160,25 @@ static void LogUTF8Msg(PyObject *args)
     }
 }
 
+/* Returns the UTF-8 text of a str for a log message. A str that has no UTF-8
+ * form (for example one holding a lone surrogate) is logged as a placeholder,
+ * and no exception is left set; the conversion of the value reports it. */
+static const char *LogUTF8Str(PyObject *obj)
+{
+    const char *str = NULL;
+    if (obj == NULL)
+    {
+        return "NULL";
+    }
+    str = PyUnicode_AsUTF8(obj);
+    if (str == NULL)
+    {
+        PyErr_Clear();
+        return "<not encodable as UTF-8>";
+    }
+    return str;
+}
+
 /* Defines a linked list structure for error messages */
 typedef struct _error_msg_node
 {
@@ -192,6 +211,7 @@ typedef struct _param_cache_node
     SQLINTEGER *ivalueArray;          /* Temp storage array of values */
     double *fvalueArray;              /* Temp storage array of values */
     SQLINTEGER *bind_indicator_array; /* Temp storage array of values */
+    SQLINTEGER svalue_stride;         /* Per-element buffer length of a list bound in svalue, 0 if not set */
     SQLLEN cardinality;
     SQLLEN actual_cardinality;
     struct _param_cache_node *next;   /* Pointer to next node */
@@ -443,6 +463,7 @@ static PyTypeObject stmt_handleType = {
 
 /* Forward declarations for functions used by rowset fetch helper */
 static RETCODE _python_ibm_db_get_data(stmt_handle *stmt_res, int col_num, short ctype, void *buff, int in_length, SQLINTEGER *out_length);
+static RETCODE _python_ibm_db_get_data_rest(stmt_handle *stmt_res, int col_num, short ctype, void **buff, int buff_size, SQLINTEGER *out_length);
 static void _python_ibm_db_init_error_info(stmt_handle *stmt_res);
 static int _python_ibm_db_get_result_set_info(stmt_handle *stmt_res);
 
@@ -488,7 +509,7 @@ char *estrndup(char *data, int max)
         PyErr_SetString(PyExc_Exception, "Failed to Allocate Memory");
         return NULL;
     }
-    strcpy(dup, data);
+    snprintf(dup, len + 1, "%s", data);
     return dup;
 }
 
@@ -751,15 +772,19 @@ static void _python_ibm_db_free_conn_struct(conn_handle *handle)
         }
         Py_BEGIN_ALLOW_THREADS;
         SQLDisconnect((SQLHDBC)handle->hdbc);
-        snprintf(messageStr, sizeof(messageStr), "SQLDisconnect called with hdbc=%p", (void *)handle->hdbc);
-        LogMsg(DEBUG, messageStr);
         SQLFreeHandle(SQL_HANDLE_DBC, handle->hdbc);
-        snprintf(messageStr, sizeof(messageStr), "SQLFreeHandle called with SQL_HANDLE_DBC=%d, handle_hdbc=%p", SQL_HANDLE_DBC, (void *)handle->hdbc);
-        LogMsg(DEBUG, messageStr);
         /* Do NOT free the shared env handle for coordinated connections */
         if (!handle->flag_coordinated)
         {
             SQLFreeHandle(SQL_HANDLE_ENV, handle->henv);
+        }
+        Py_END_ALLOW_THREADS;
+        snprintf(messageStr, sizeof(messageStr), "SQLDisconnect called with hdbc=%p", (void *)handle->hdbc);
+        LogMsg(DEBUG, messageStr);
+        snprintf(messageStr, sizeof(messageStr), "SQLFreeHandle called with SQL_HANDLE_DBC=%d, handle_hdbc=%p", SQL_HANDLE_DBC, (void *)handle->hdbc);
+        LogMsg(DEBUG, messageStr);
+        if (!handle->flag_coordinated)
+        {
             snprintf(messageStr, sizeof(messageStr), "SQLFreeHandle called with SQL_HANDLE_ENV=%d, handle->henv=%p", SQL_HANDLE_ENV, (void *)handle->henv);
             LogMsg(DEBUG, messageStr);
         }
@@ -767,7 +792,6 @@ static void _python_ibm_db_free_conn_struct(conn_handle *handle)
         {
             LogMsg(INFO, "Coordinated connection: skipping SQLFreeHandle for shared env");
         }
-        Py_END_ALLOW_THREADS;
     }
     else
     {
@@ -866,6 +890,11 @@ static void _python_ibm_db_free_result_struct(stmt_handle *handle)
                 case SQL_NUMERIC:
                 case SQL_XML:
                 case SQL_DECFLOAT:
+                case SQL_BINARY:
+#ifndef PASE /* i5/OS SQL_LONGVARBINARY is SQL_VARBINARY */
+                case SQL_LONGVARBINARY:
+#endif /* PASE */
+                case SQL_VARBINARY:
                     if (handle->row_data[i].data.str_val != NULL)
                     {
                         snprintf(messageStr, sizeof(messageStr), "Freeing row_data[%d].data.str_val=%p", i, handle->row_data[i].data.str_val);
@@ -977,6 +1006,7 @@ static stmt_handle *_ibm_db_new_stmt_struct(conn_handle *conn_res)
 
     /* Initialize stmt resource so parsing assigns updated options if needed */
     stmt_res->hdbc = conn_res->hdbc;
+    stmt_res->hstmt = -1;
     stmt_res->conn_res = conn_res;
     Py_INCREF(conn_res);
     stmt_res->s_bin_mode = conn_res->c_bin_mode;
@@ -1063,7 +1093,7 @@ static void _python_ibm_db_check_sql_errors(SQLHANDLE handle, SQLSMALLINT hType,
     SQLCHAR msg[SQL_MAX_MESSAGE_LENGTH + 1] = {0};
     SQLCHAR sqlstate[SQL_SQLSTATE_SIZE + 1] = {0};
     SQLCHAR errMsg[DB2_MAX_ERR_MSG_LEN] = {0};
-    SQLCHAR errcode[SQL_SQLCODE_SIZE + 1] = {0};
+    SQLCHAR errcode[24] = {0};
     SQLINTEGER sqlcode = 0;
     SQLSMALLINT length = 0;
     char *p = NULL;
@@ -1077,7 +1107,7 @@ static void _python_ibm_db_check_sql_errors(SQLHANDLE handle, SQLSMALLINT hType,
                         SQL_MAX_MESSAGE_LENGTH + 1, &length);
     snprintf(messageStr, sizeof(messageStr), "SQLGetDiagRec returned rc1=%d, sqlstate=%s, sqlcode=%d, length=%d",
              rc1, sqlstate, sqlcode, length);
-    sprintf((char *)errcode, "SQLCODE=%d", (int)sqlcode);
+    snprintf((char *)errcode, sizeof(errcode), "SQLCODE=%d", (int)sqlcode);
     LogMsg(DEBUG, messageStr);
     if (rc1 == SQL_SUCCESS)
     {
@@ -1694,6 +1724,12 @@ static int _python_ibm_db_assign_options(void *handle, int type, long opt_key, P
             LogMsg(DEBUG, messageStr);
 #ifdef __MVS__
             option_str = getUnicodeDataAsSQLCHAR(data, &isNewBuffer);
+            if (option_str == NULL)
+            {
+                LogMsg(ERROR, "Failed to convert statement attribute value");
+                Py_DECREF(data);
+                return -1;
+            }
             snprintf(messageStr, sizeof(messageStr), "Option string (SQLCHAR) pointer: %p, isNewBuffer: %d", option_str, isNewBuffer);
             LogMsg(DEBUG, messageStr);
             Py_BEGIN_ALLOW_THREADS;
@@ -1704,6 +1740,12 @@ static int _python_ibm_db_assign_options(void *handle, int type, long opt_key, P
             LogMsg(DEBUG, messageStr);
 #else
             option_str = getUnicodeDataAsSQLWCHAR(data, &isNewBuffer, NULL);
+            if (option_str == NULL)
+            {
+                LogMsg(ERROR, "Failed to convert statement attribute value");
+                Py_DECREF(data);
+                return -1;
+            }
             snprintf(messageStr, sizeof(messageStr), "Option string (SQLWCHAR) pointer: %p, isNewBuffer: %d", option_str, isNewBuffer);
             LogMsg(DEBUG, messageStr);
             Py_BEGIN_ALLOW_THREADS;
@@ -1802,24 +1844,36 @@ static int _python_ibm_db_assign_options(void *handle, int type, long opt_key, P
             LogMsg(DEBUG, messageStr);
 #ifdef __MVS__
             option_str = getUnicodeDataAsSQLCHAR(data, &isNewBuffer);
+            if (option_str == NULL)
+            {
+                LogMsg(ERROR, "Failed to convert connection attribute value");
+                Py_DECREF(data);
+                return -1;
+            }
             snprintf(messageStr, sizeof(messageStr), "Option string (SQLCHAR) pointer: %p, isNewBuffer: %d", option_str, isNewBuffer);
             LogMsg(DEBUG, messageStr);
             Py_BEGIN_ALLOW_THREADS;
             rc = SQLSetConnectAttr((SQLHSTMT)((conn_handle *)handle)->hdbc, opt_key, (SQLPOINTER)option_str, SQL_NTS);
+            Py_END_ALLOW_THREADS;
             snprintf(messageStr, sizeof(messageStr), "SQLSetConnectAttr called with hdbc: %p, opt_key: %ld, option_str: %p, SQL_NTS, and retured rc: %d",
                      ((conn_handle *)handle)->hdbc, opt_key, (void *)option_str, rc);
             LogMsg(DEBUG, messageStr);
-            Py_END_ALLOW_THREADS;
 #else
             option_str = getUnicodeDataAsSQLWCHAR(data, &isNewBuffer, NULL);
+            if (option_str == NULL)
+            {
+                LogMsg(ERROR, "Failed to convert connection attribute value");
+                Py_DECREF(data);
+                return -1;
+            }
             snprintf(messageStr, sizeof(messageStr), "Option string (SQLWCHAR) pointer: %p, isNewBuffer: %d", option_str, isNewBuffer);
             LogMsg(DEBUG, messageStr);
             Py_BEGIN_ALLOW_THREADS;
             rc = SQLSetConnectAttrW((SQLHSTMT)((conn_handle *)handle)->hdbc, opt_key, (SQLPOINTER)option_str, SQL_NTS);
+            Py_END_ALLOW_THREADS;
             snprintf(messageStr, sizeof(messageStr), "SQLSetConnectAttrW called with hdbc: %p, opt_key: %ld, option_str: %p, SQL_NTS, and retured rc: %d",
                      ((conn_handle *)handle)->hdbc, opt_key, (void *)option_str, rc);
             LogMsg(INFO, messageStr);
-            Py_END_ALLOW_THREADS;
 #endif
             if (rc == SQL_ERROR)
             {
@@ -1853,17 +1907,17 @@ static int _python_ibm_db_assign_options(void *handle, int type, long opt_key, P
 #ifdef __MVS__
             Py_BEGIN_ALLOW_THREADS;
             rc = SQLSetConnectAttr((SQLHSTMT)((conn_handle *)handle)->hdbc, opt_key, (SQLPOINTER)option_num, SQL_IS_INTEGER);
+            Py_END_ALLOW_THREADS;
             snprintf(messageStr, sizeof(messageStr), "SQLSetConnectAttr called with hdbc: %p, opt_key: %ld, option_num: %ld, SQL_IS_INTEGER, and retured rc: %d",
                      ((conn_handle *)handle)->hdbc, opt_key, (long)option_num, rc);
             LogMsg(DEBUG, messageStr);
-            Py_END_ALLOW_THREADS;
 #else
             Py_BEGIN_ALLOW_THREADS;
             rc = SQLSetConnectAttrW((SQLHSTMT)((conn_handle *)handle)->hdbc, opt_key, (SQLPOINTER)option_num, SQL_IS_INTEGER);
+            Py_END_ALLOW_THREADS;
             snprintf(messageStr, sizeof(messageStr), "SQLSetConnectAttrW called with hdbc: %p, opt_key: %ld, option_num: %ld, SQL_IS_INTEGER, and retured rc: %d",
                      ((conn_handle *)handle)->hdbc, opt_key, (long)option_num, rc);
             LogMsg(DEBUG, messageStr);
-            Py_END_ALLOW_THREADS;
 #endif
             if (rc == SQL_ERROR)
             {
@@ -1906,6 +1960,13 @@ static int _python_ibm_db_parse_options(PyObject *options, int type, void *handl
     LogMsg(INFO, messageStr);
     if (!NIL_P(options))
     {
+        if (!PyDict_Check(options))
+        {
+            LogMsg(EXCEPTION, "options Parameter must be of type dictionary");
+            PyErr_SetString(PyExc_Exception, "options Parameter must be of type dictionary");
+            LogMsg(INFO, "exit _python_ibm_db_parse_options()");
+            return SQL_ERROR;
+        }
         keys = PyDict_Keys(options);
         numOpts = PyList_Size(keys);
         snprintf(messageStr, sizeof(messageStr), "Number of options: %d", numOpts);
@@ -2279,11 +2340,11 @@ static int _python_ibm_db_bind_column_helper(stmt_handle *stmt_res)
             }
             snprintf(messageStr, sizeof(messageStr), "Allocated memory for str_val with length %d", in_length);
             LogMsg(DEBUG, messageStr);
-            Py_BEGIN_ALLOW_THREADS;
             snprintf(messageStr, sizeof(messageStr),
                      "Calling SQLBindCol with parameters: hstmt=%p, col=%d, sql_type=SQL_C_CHAR, buffer_size=%d, out_length=%p",
                      stmt_res->hstmt, i + 1, in_length, &stmt_res->row_data[i].out_length);
             LogMsg(DEBUG, messageStr);
+            Py_BEGIN_ALLOW_THREADS;
             rc = SQLBindCol((SQLHSTMT)stmt_res->hstmt, (SQLUSMALLINT)(i + 1),
                             SQL_C_CHAR, row_data->str_val, in_length,
                             (SQLINTEGER *)(&stmt_res->row_data[i].out_length));
@@ -2459,10 +2520,10 @@ static int _python_ibm_db_bind_column_helper(stmt_handle *stmt_res)
         case SQL_INTEGER:
             snprintf(messageStr, sizeof(messageStr), "Case SQL_INTEGER for column index %d", i);
             LogMsg(DEBUG, messageStr);
-            Py_BEGIN_ALLOW_THREADS;
             snprintf(messageStr, sizeof(messageStr), "Calling SQLBindCol with parameters: hstmt=%p, col=%d, sql_type=SQL_C_DEFAULT, buffer=%p, buffer_size=%zu, out_length=%p",
                      stmt_res->hstmt, i + 1, &row_data->i_val, sizeof(row_data->i_val), &stmt_res->row_data[i].out_length);
             LogMsg(DEBUG, messageStr);
+            Py_BEGIN_ALLOW_THREADS;
             rc = SQLBindCol((SQLHSTMT)stmt_res->hstmt, (SQLUSMALLINT)(i + 1),
                             SQL_C_DEFAULT, &row_data->i_val,
                             sizeof(row_data->i_val),
@@ -2503,10 +2564,10 @@ static int _python_ibm_db_bind_column_helper(stmt_handle *stmt_res)
         case SQL_REAL:
             snprintf(messageStr, sizeof(messageStr), "Case SQL_REAL for column index %d", i);
             LogMsg(DEBUG, messageStr);
-            Py_BEGIN_ALLOW_THREADS;
             snprintf(messageStr, sizeof(messageStr), "Calling SQLBindCol with parameters: hstmt=%p, col=%d, sql_type=SQL_C_FLOAT, buffer=%p, buffer_size=%zu, out_length=%p",
                      stmt_res->hstmt, i + 1, &row_data->r_val, sizeof(row_data->r_val), &stmt_res->row_data[i].out_length);
             LogMsg(DEBUG, messageStr);
+            Py_BEGIN_ALLOW_THREADS;
             rc = SQLBindCol((SQLHSTMT)stmt_res->hstmt, (SQLUSMALLINT)(i + 1),
                             SQL_C_FLOAT, &row_data->r_val,
                             sizeof(row_data->r_val),
@@ -2525,10 +2586,10 @@ static int _python_ibm_db_bind_column_helper(stmt_handle *stmt_res)
         case SQL_FLOAT:
             snprintf(messageStr, sizeof(messageStr), "Case SQL_FLOAT for column index %d", i);
             LogMsg(DEBUG, messageStr);
-            Py_BEGIN_ALLOW_THREADS;
             snprintf(messageStr, sizeof(messageStr), "Calling SQLBindCol with parameters: hstmt=%p, col=%d, sql_type=SQL_C_DEFAULT, buffer=%p, buffer_size=%zu, out_length=%p",
                      stmt_res->hstmt, i + 1, &row_data->f_val, sizeof(row_data->f_val), &stmt_res->row_data[i].out_length);
             LogMsg(DEBUG, messageStr);
+            Py_BEGIN_ALLOW_THREADS;
             rc = SQLBindCol((SQLHSTMT)stmt_res->hstmt, (SQLUSMALLINT)(i + 1),
                             SQL_C_DEFAULT, &row_data->f_val,
                             sizeof(row_data->f_val),
@@ -3032,12 +3093,9 @@ static PyObject *_python_ibm_db_build_row_from_rowset(
 
             if (rc == SQL_SUCCESS_WITH_INFO)
             {
-                void *tmp = (void *)ALLOC_N(char, lob_length + INIT_BUFSIZ + len_terChar);
-                if (tmp == NULL) { PyMem_Del(out_ptr); PyErr_SetString(PyExc_Exception, "Failed to Allocate Memory for LOB Data"); Py_DECREF(row_tuple); return NULL; }
-                memcpy(tmp, out_ptr, INIT_BUFSIZ);
-                PyMem_Del(out_ptr); out_ptr = tmp;
-                rc = _python_ibm_db_get_data(stmt_res, col + 1, targetCType,
-                    (char *)out_ptr + INIT_BUFSIZ, lob_length + len_terChar, &lob_length);
+                rc = _python_ibm_db_get_data_rest(stmt_res, col + 1, targetCType, &out_ptr,
+                                                  INIT_BUFSIZ + len_terChar, &lob_length);
+                if (out_ptr == NULL) { Py_DECREF(row_tuple); return NULL; }
                 if (rc == SQL_ERROR)
                 {
                     PyMem_Del(out_ptr);
@@ -3048,16 +3106,16 @@ static PyObject *_python_ibm_db_build_row_from_rowset(
                 }
 #ifdef __MVS__
                 if (targetCType == SQL_C_BINARY)
-                    value = PyBytes_FromStringAndSize((char *)out_ptr, INIT_BUFSIZ + lob_length);
+                    value = PyBytes_FromStringAndSize((char *)out_ptr, lob_length);
                 else
                 {
-                    value = PyUnicode_DecodeLatin1((char *)out_ptr, INIT_BUFSIZ + lob_length, NULL);
+                    value = PyUnicode_DecodeLatin1((char *)out_ptr, lob_length, NULL);
                 }
 #else
                 if (len_terChar == sizeof(SQLWCHAR))
-                    value = getSQLWCharAsPyUnicodeObject(out_ptr, INIT_BUFSIZ + lob_length);
+                    value = getSQLWCharAsPyUnicodeObject(out_ptr, lob_length);
                 else
-                    value = PyBytes_FromStringAndSize((char *)out_ptr, INIT_BUFSIZ + lob_length);
+                    value = PyBytes_FromStringAndSize((char *)out_ptr, lob_length);
 #endif
             }
             else if (rc == SQL_ERROR)
@@ -3098,6 +3156,19 @@ static PyObject *_python_ibm_db_build_row_from_rowset(
         else
         {
             base_ptr = (char *)bufs[col].data + (row_idx * bufs[col].elem_size);
+            /* After truncation the indicator gives the full length; decode
+             * only what the driver wrote into this row's slot, less the
+             * terminator for character data. */
+            if (out_length > 0)
+            {
+                SQLLEN max_length = bufs[col].elem_size;
+                if (bufs[col].ctype == SQL_C_WCHAR)
+                    max_length -= sizeof(SQLWCHAR);
+                else if (bufs[col].ctype == SQL_C_CHAR)
+                    max_length -= 1;
+                if (out_length > max_length)
+                    out_length = max_length;
+            }
             switch (column_type)
             {
             case SQL_CHAR:
@@ -3541,6 +3612,10 @@ cleanup_attrs:
             case SQL_VARGRAPHIC: case SQL_LONGVARGRAPHIC:
             case SQL_BIGINT: case SQL_DECIMAL: case SQL_NUMERIC:
             case SQL_XML: case SQL_DECFLOAT:
+            case SQL_BINARY: case SQL_VARBINARY:
+#ifndef PASE /* i5/OS SQL_LONGVARBINARY is SQL_VARBINARY */
+            case SQL_LONGVARBINARY:
+#endif /* PASE */
                 if (stmt_res->row_data[i].data.str_val != NULL) { PyMem_Del(stmt_res->row_data[i].data.str_val); stmt_res->row_data[i].data.str_val = NULL; }
                 if (stmt_res->row_data[i].data.w_val != NULL) { PyMem_Del(stmt_res->row_data[i].data.w_val); stmt_res->row_data[i].data.w_val = NULL; }
                 break;
@@ -3581,12 +3656,72 @@ static void _python_ibm_db_clear_stmt_err_cache(void)
     LogMsg(INFO, "exit _python_ibm_db_clear_stmt_err_cache()");
 }
 
+/* Copy a connection string into buf for logging, with the value of each
+ * PWD keyword replaced by ****. The caller's string is not changed.
+ */
+static const char *_python_ibm_db_mask_pwd(const char *conn_str, char *buf, size_t buf_len)
+{
+    const char *mask = "****";
+    size_t i = 0, o = 0, k, e;
+    int key_start = 1;
+
+    if (conn_str == NULL || buf_len == 0)
+    {
+        return conn_str;
+    }
+    while (conn_str[i] != '\0' && o + 1 < buf_len)
+    {
+        if (key_start)
+        {
+            k = i;
+            while (isspace((unsigned char)conn_str[k]))
+                k++;
+            /* NEWPWD= is masked as well as PWD= */
+            if (toupper((unsigned char)conn_str[k]) == 'N' &&
+                toupper((unsigned char)conn_str[k + 1]) == 'E' &&
+                toupper((unsigned char)conn_str[k + 2]) == 'W')
+                k += 3;
+            if (toupper((unsigned char)conn_str[k]) == 'P' &&
+                toupper((unsigned char)conn_str[k + 1]) == 'W' &&
+                toupper((unsigned char)conn_str[k + 2]) == 'D')
+            {
+                e = k + 3;
+                while (isspace((unsigned char)conn_str[e]))
+                    e++;
+                if (conn_str[e] == '=')
+                {
+                    while (i <= e && o + 1 < buf_len)
+                        buf[o++] = conn_str[i++];
+                    for (k = 0; mask[k] != '\0' && o + 1 < buf_len; k++)
+                        buf[o++] = mask[k];
+                    /* Skip the value, which may be enclosed in braces */
+                    i = e + 1;
+                    while (isspace((unsigned char)conn_str[i]))
+                        i++;
+                    if (conn_str[i] == '{')
+                    {
+                        while (conn_str[i] != '\0' && conn_str[i] != '}')
+                            i++;
+                    }
+                    while (conn_str[i] != '\0' && conn_str[i] != ';')
+                        i++;
+                    key_start = 0;
+                    continue;
+                }
+            }
+        }
+        key_start = (conn_str[i] == ';');
+        buf[o++] = conn_str[i++];
+    }
+    buf[o] = '\0';
+    return buf;
+}
+
 /*    static int _python_ibm_db_connect_helper( argc, argv, isPersistent ) */
 static PyObject *_python_ibm_db_connect_helper(PyObject *self, PyObject *args, int isPersistent)
 {
     LogMsg(INFO, "entry _python_ibm_db_connect_helper()");
     LogMsg(DEBUG, "In process of connection");
-    LogUTF8Msg(args);
     PyObject *databaseObj = NULL;
     PyObject *uidObj = NULL;
     PyObject *passwordObj = NULL;
@@ -3898,6 +4033,19 @@ static PyObject *_python_ibm_db_connect_helper(PyObject *self, PyObject *args, i
                 return NULL;
             }
             database = getUnicodeDataAsSQLWCHAR(databaseObj, &isNewBuffer, NULL);
+            if (database == NULL)
+            {
+                LogMsg(ERROR, "Failed to convert database parameter");
+                Py_BEGIN_ALLOW_THREADS;
+                SQLFreeHandle(SQL_HANDLE_DBC, conn_res->hdbc);
+                SQLFreeHandle(SQL_HANDLE_ENV, conn_res->henv);
+                Py_END_ALLOW_THREADS;
+                Py_XDECREF(databaseObj);
+                Py_XDECREF(uidObj);
+                Py_XDECREF(passwordObj);
+                rc = SQL_ERROR;
+                break;
+            }
             if (PyUnicode_Contains(databaseObj, equal) > 0)
             {
                 LogMsg(DEBUG, "Using SQLDriverConnectW for connection");
@@ -3906,8 +4054,9 @@ static PyObject *_python_ibm_db_connect_helper(PyObject *self, PyObject *args, i
                                        database, SQL_NTS, NULL, 0, NULL,
                                        SQL_DRIVER_NOPROMPT);
                 Py_END_ALLOW_THREADS;
+                char maskedDatabase[sizeof(messageStr)];
                 snprintf(messageStr, sizeof(messageStr), "SQLDriverConnectW called with parameters: conn_res->hdbc=%p, SQLHWND=NULL, database=%s, SQL_NTS=%d, NULL, 0, NULL, SQL_DRIVER_NOPROMPT=%d and returned rc=%d",
-                         (void *)conn_res->hdbc, PyUnicode_AsUTF8(databaseObj), SQL_NTS, SQL_DRIVER_NOPROMPT, rc);
+                         (void *)conn_res->hdbc, _python_ibm_db_mask_pwd(PyUnicode_AsUTF8(databaseObj), maskedDatabase, sizeof(maskedDatabase)), SQL_NTS, SQL_DRIVER_NOPROMPT, rc);
                 LogMsg(DEBUG, messageStr);
             }
             else
@@ -3919,39 +4068,47 @@ static PyObject *_python_ibm_db_connect_helper(PyObject *self, PyObject *args, i
                     PyErr_SetString(PyExc_Exception, "Supplied Parameter is invalid");
                     return NULL;
                 }
-                uid = getUnicodeDataAsSQLWCHAR(uidObj, &isNewBuffer, NULL);
-                password = getUnicodeDataAsSQLWCHAR(passwordObj, &isNewBuffer, NULL);
-                Py_BEGIN_ALLOW_THREADS;
 #ifdef __MVS__
-                rc = SQLConnectW((SQLHDBC)conn_res->hdbc,
-                                 database,
-                                 PyUnicode_GetLength(databaseObj) * 2,
-                                 uid,
-                                 PyUnicode_GetLength(uidObj) * 2,
-                                 password,
-                                 PyUnicode_GetLength(passwordObj) * 2);
-			    snprintf(messageStr, sizeof(messageStr), "SQLConnectW called with parameters: conn_res->hdbc=%p, database=%s, databaseLen=%zd, uid=%s, uidLen=%zd, password=%s, passwordLen=%zd and returned rc=%d",
-                         (void *)conn_res->hdbc, PyUnicode_AsUTF8(databaseObj),
-                         PyUnicode_GetLength(databaseObj) * 2, PyUnicode_AsUTF8(uidObj),
-                         PyUnicode_GetLength(uidObj) * 2, PyUnicode_AsUTF8(passwordObj),
-                         PyUnicode_GetLength(passwordObj) * 2, rc);
-                LogMsg(DEBUG, messageStr);
+                Py_ssize_t databaseLen = PyUnicode_GetLength(databaseObj) * 2;
+                Py_ssize_t uidLen = PyUnicode_GetLength(uidObj) * 2;
+                Py_ssize_t passwordLen = PyUnicode_GetLength(passwordObj) * 2;
 #else
+                Py_ssize_t databaseLen = PyUnicode_GetLength(databaseObj);
+                Py_ssize_t uidLen = PyUnicode_GetLength(uidObj);
+                Py_ssize_t passwordLen = PyUnicode_GetLength(passwordObj);
+#endif
+                uid = getUnicodeDataAsSQLWCHAR(uidObj, &isNewBuffer, NULL);
+                if (uid != NULL)
+                {
+                    password = getUnicodeDataAsSQLWCHAR(passwordObj, &isNewBuffer, NULL);
+                }
+                if (uid == NULL || password == NULL)
+                {
+                    LogMsg(ERROR, "Failed to convert uid or password parameter");
+                    Py_BEGIN_ALLOW_THREADS;
+                    SQLFreeHandle(SQL_HANDLE_DBC, conn_res->hdbc);
+                    SQLFreeHandle(SQL_HANDLE_ENV, conn_res->henv);
+                    Py_END_ALLOW_THREADS;
+                    Py_XDECREF(databaseObj);
+                    Py_XDECREF(uidObj);
+                    Py_XDECREF(passwordObj);
+                    rc = SQL_ERROR;
+                    break;
+                }
+                Py_BEGIN_ALLOW_THREADS;
                 rc = SQLConnectW((SQLHDBC)conn_res->hdbc,
                                  database,
-                                 PyUnicode_GetLength(databaseObj),
+                                 databaseLen,
                                  uid,
-                                 PyUnicode_GetLength(uidObj),
+                                 uidLen,
                                  password,
-                                 PyUnicode_GetLength(passwordObj));
-                snprintf(messageStr, sizeof(messageStr), "SQLConnectW called with parameters: conn_res->hdbc=%p, database=%s, databaseLen=%zd, uid=%s, uidLen=%zd, password=%s, passwordLen=%zd and returned rc=%d",
-                         (void *)conn_res->hdbc, PyUnicode_AsUTF8(databaseObj),
-                         PyUnicode_GetLength(databaseObj), PyUnicode_AsUTF8(uidObj),
-                         PyUnicode_GetLength(uidObj), PyUnicode_AsUTF8(passwordObj),
-                         PyUnicode_GetLength(passwordObj), rc);
-                LogMsg(DEBUG, messageStr);
-#endif
+                                 passwordLen);
                 Py_END_ALLOW_THREADS;
+                snprintf(messageStr, sizeof(messageStr), "SQLConnectW called with parameters: conn_res->hdbc=%p, database=%s, databaseLen=%zd, uid=%s, uidLen=%zd and returned rc=%d",
+                         (void *)conn_res->hdbc, PyUnicode_AsUTF8(databaseObj),
+                         databaseLen, PyUnicode_AsUTF8(uidObj),
+                         uidLen, rc);
+                LogMsg(DEBUG, messageStr);
             }
             if (rc == SQL_ERROR || rc == SQL_SUCCESS_WITH_INFO)
             {
@@ -4129,6 +4286,8 @@ static PyObject *getSQLWCharAsPyUnicodeObject(SQLWCHAR *sqlwcharData, int sqlwch
     snprintf(messageStr, sizeof(messageStr), "sysmodule obtained: %p, maxuni obtained: %p, maxuniValue: %ld",
              (void *)sysmodule, (void *)maxuni, maxuniValue);
     LogMsg(DEBUG, messageStr);
+    Py_XDECREF(maxuni);
+    Py_XDECREF(sysmodule);
 
     if (maxuniValue <= 65536)
     {
@@ -4168,12 +4327,23 @@ static SQLCHAR *getUnicodeDataAsSQLCHAR(PyObject *pyobj, int *isNewBuffer)
     LogMsg(DEBUG, messageStr);
     SQLCHAR *pNewBuffer = NULL;
     PyObject *pyBytesobj = PyUnicode_AsUTF8String(pyobj);
+    if (pyBytesobj == NULL)
+    {
+        LogMsg(ERROR, "PyUnicode_AsUTF8String() failed");
+        return NULL;
+    }
     int nCharLen = PyBytes_GET_SIZE(pyBytesobj);
     snprintf(messageStr, sizeof(messageStr), "pyBytesobj obtained: %p, Number of bytes (nCharLen): %d", (void *)pyBytesobj, nCharLen);
     LogMsg(DEBUG, messageStr);
 
     *isNewBuffer = 1;
     pNewBuffer = (SQLCHAR *)ALLOC_N(SQLCHAR, nCharLen + 1);
+    if (pNewBuffer == NULL)
+    {
+        PyErr_NoMemory();
+        Py_DECREF(pyBytesobj);
+        return NULL;
+    }
     snprintf(messageStr, sizeof(messageStr), "Allocated new buffer: pNewBuffer=%p, size=%d", (void *)pNewBuffer, nCharLen + 1);
     LogMsg(DEBUG, messageStr);
     memset(pNewBuffer, 0, sizeof(SQLCHAR) * (nCharLen + 1));
@@ -4202,7 +4372,18 @@ static SQLWCHAR *getUnicodeDataAsSQLWCHAR(PyObject *pyobj, int *isNewBuffer, Py_
     snprintf(messageStr, sizeof(messageStr), "Unicode length (nCharLen): %d", nCharLen);
     LogMsg(DEBUG, messageStr);
     sysmodule = PyImport_ImportModule("sys");
+    if (sysmodule == NULL)
+    {
+        LogMsg(ERROR, "PyImport_ImportModule(\"sys\") failed");
+        return NULL;
+    }
     maxuni = PyObject_GetAttrString(sysmodule, "maxunicode");
+    if (maxuni == NULL)
+    {
+        LogMsg(ERROR, "Failed to get sys.maxunicode");
+        Py_DECREF(sysmodule);
+        return NULL;
+    }
     maxuniValue = PyLong_AsLong(maxuni);
     snprintf(messageStr, sizeof(messageStr), "sysmodule obtained: %p, maxuni obtained: %p, maxuniValue: %ld", (void *)sysmodule, (void *)maxuni, maxuniValue);
     LogMsg(DEBUG, messageStr);
@@ -4374,13 +4555,13 @@ static int _python_ibm_db_set_decfloat_rounding_mode_client(SQLHANDLE hdbc)
     LogMsg(DEBUG, messageStr);
     Py_BEGIN_ALLOW_THREADS;
     rc = SQLFetch(hstmt);
+    Py_END_ALLOW_THREADS;
     if (rc == SQL_SUCCESS_WITH_INFO)
     {
         _python_ibm_db_check_sql_errors((SQLHSTMT)hstmt,
                                         SQL_HANDLE_STMT, rc, 1, NULL,
                                         -1, 1);
     }
-    Py_END_ALLOW_THREADS;
     snprintf(messageStr, sizeof(messageStr), "SQLFetch result: rc=%d", rc);
     LogMsg(DEBUG, messageStr);
 
@@ -4862,7 +5043,13 @@ static int _python_ibm_db_createdb(conn_handle *conn_res, PyObject *dbNameObj, P
         if (dbNameObj != NULL && dbNameObj != Py_None)
         {
             dbName = getUnicodeDataAsSQLWCHAR(dbNameObj, &isNewBuffer, NULL);
-            snprintf(messageStr, sizeof(messageStr), "dbName obtained, dbName=%ls, isNewBuffer=%d", dbName, isNewBuffer);
+            if (dbName == NULL)
+            {
+                LogMsg(ERROR, "Failed to convert dbNameObj to SQLWCHAR");
+                _python_clear_local_var(dbNameObj, dbName, NULL, NULL, NULL, NULL, isNewBuffer);
+                return -1;
+            }
+            snprintf(messageStr, sizeof(messageStr), "dbName obtained, dbName=%s, isNewBuffer=%d", PyUnicode_AsUTF8(dbNameObj), isNewBuffer);
             LogMsg(DEBUG, messageStr);
         }
         else
@@ -4877,7 +5064,13 @@ static int _python_ibm_db_createdb(conn_handle *conn_res, PyObject *dbNameObj, P
             if (codesetObj != NULL && codesetObj != Py_None)
             {
                 codeset = getUnicodeDataAsSQLWCHAR(codesetObj, &isNewBuffer, NULL);
-                snprintf(messageStr, sizeof(messageStr), "codeset obtained, codeset=%ls, isNewBuffer=%d", codeset, isNewBuffer);
+                if (codeset == NULL)
+                {
+                    LogMsg(ERROR, "Failed to convert codesetObj to SQLWCHAR");
+                    _python_clear_local_var(dbNameObj, dbName, codesetObj, codeset, NULL, NULL, isNewBuffer);
+                    return -1;
+                }
+                snprintf(messageStr, sizeof(messageStr), "codeset obtained, codeset=%s, isNewBuffer=%d", PyUnicode_AsUTF8(codesetObj), isNewBuffer);
                 LogMsg(DEBUG, messageStr);
             }
             else
@@ -4890,10 +5083,16 @@ static int _python_ibm_db_createdb(conn_handle *conn_res, PyObject *dbNameObj, P
         if (!NIL_P(modeObj))
         {
             modeObj = PyUnicode_FromObject(modeObj);
-            if (codesetObj != NULL && codesetObj != Py_None)
+            if (modeObj != NULL && modeObj != Py_None)
             {
                 mode = getUnicodeDataAsSQLWCHAR(modeObj, &isNewBuffer, NULL);
-                snprintf(messageStr, sizeof(messageStr), "mode obtained, mode=%ls, isNewBuffer=%d", mode, isNewBuffer);
+                if (mode == NULL)
+                {
+                    LogMsg(ERROR, "Failed to convert modeObj to SQLWCHAR");
+                    _python_clear_local_var(dbNameObj, dbName, codesetObj, codeset, modeObj, mode, isNewBuffer);
+                    return -1;
+                }
+                snprintf(messageStr, sizeof(messageStr), "mode obtained, mode=%s, isNewBuffer=%d", PyUnicode_AsUTF8(modeObj), isNewBuffer);
                 LogMsg(DEBUG, messageStr);
             }
             else
@@ -5035,7 +5234,13 @@ static int _python_ibm_db_dropdb(conn_handle *conn_res, PyObject *dbNameObj, int
         if (dbNameObj != NULL && dbNameObj != Py_None)
         {
             dbName = getUnicodeDataAsSQLWCHAR(dbNameObj, &isNewBuffer, NULL);
-            snprintf(messageStr, sizeof(messageStr), "dbName obtained, dbName=%ls, isNewBuffer=%d", dbName, isNewBuffer);
+            if (dbName == NULL)
+            {
+                LogMsg(ERROR, "Failed to convert dbNameObj to SQLWCHAR");
+                _python_clear_local_var(dbNameObj, dbName, NULL, NULL, NULL, NULL, isNewBuffer);
+                return -1;
+            }
+            snprintf(messageStr, sizeof(messageStr), "dbName obtained, dbName=%s, isNewBuffer=%d", PyUnicode_AsUTF8(dbNameObj), isNewBuffer);
             LogMsg(DEBUG, messageStr);
         }
         else
@@ -5122,15 +5327,22 @@ static int _python_ibm_db_dropdb(conn_handle *conn_res, PyObject *dbNameObj, int
     }
 }
 
-static void _python_ibm_db_debug(PyObject *self, PyObject *args)
+static int _python_ibm_db_debug(PyObject *self, PyObject *args)
 {
     PyObject *arg = NULL;
-    debug_mode = 0; // 0 means false by default
-    fileName = NULL;
+    const char *name = NULL;
+    char *newName = NULL;
 
     if (!PyArg_ParseTuple(args, "O", &arg))
     {
+        return -1;
     }
+
+    /* LogMsg() is only called with the GIL held, and so is this function,
+     * so no other thread can be reading the previous file name here. */
+    debug_mode = 0; // 0 means false by default
+    PyMem_Free(fileName);
+    fileName = NULL;
 
     // Check if the argument is a boolean
     if (PyBool_Check(arg))
@@ -5140,17 +5352,27 @@ static void _python_ibm_db_debug(PyObject *self, PyObject *args)
     // Check if the argument is a string
     else if (PyUnicode_Check(arg))
     {
-        debug_mode = 1; // Enable debug mode
-        fileName = PyUnicode_AsUTF8(arg);
-        if (fileName == NULL)
+        name = PyUnicode_AsUTF8(arg);
+        if (name == NULL)
         {
-            PyErr_SetString(PyExc_TypeError, "file name must be a valid string");
+            return -1;
         }
+        /* Keep a copy: the argument's UTF-8 buffer goes away with it */
+        newName = PyMem_Malloc(strlen(name) + 1);
+        if (newName == NULL)
+        {
+            PyErr_NoMemory();
+            return -1;
+        }
+        strcpy(newName, name);
+        fileName = newName;
+        debug_mode = 1; // Enable debug mode
         // Open the file and do debugging
         FILE *log_file = fopen(fileName, "w");
         if (log_file == NULL)
         {
             PyErr_SetString(PyExc_IOError, "Failed to open the log file");
+            return -1;
         }
         else
         {
@@ -5160,7 +5382,9 @@ static void _python_ibm_db_debug(PyObject *self, PyObject *args)
     else
     {
         PyErr_SetString(PyExc_TypeError, "argument must be a boolean or a string");
+        return -1;
     }
+    return 0;
 }
 
 /*!# ibm_db.createdb
@@ -5667,7 +5891,7 @@ static void _python_ibm_db_add_param_cache(stmt_handle *stmt_res, int param_no, 
 
         if (var_pyvalue != NULL)
         {
-            Py_DECREF(curr->var_pyvalue);
+            Py_XDECREF(curr->var_pyvalue);
             Py_INCREF(var_pyvalue);
             curr->var_pyvalue = var_pyvalue;
         }
@@ -6307,7 +6531,7 @@ static PyObject *ibm_db_column_privileges(PyObject *self, PyObject *args)
         if (PyString_Check(py_qualifier) || PyUnicode_Check(py_qualifier))
         {
             py_qualifier = PyUnicode_FromObject(py_qualifier);
-            snprintf(messageStr, sizeof(messageStr), "Converted py_qualifier to Unicode: %s", PyUnicode_AsUTF8(py_qualifier));
+            snprintf(messageStr, sizeof(messageStr), "Converted py_qualifier to Unicode: %s", LogUTF8Str(py_qualifier));
             LogMsg(DEBUG, messageStr);
         }
         else
@@ -6323,7 +6547,7 @@ static PyObject *ibm_db_column_privileges(PyObject *self, PyObject *args)
         if (PyString_Check(py_owner) || PyUnicode_Check(py_owner))
         {
             py_owner = PyUnicode_FromObject(py_owner);
-            snprintf(messageStr, sizeof(messageStr), "Converted py_owner to Unicode: %s", PyUnicode_AsUTF8(py_owner));
+            snprintf(messageStr, sizeof(messageStr), "Converted py_owner to Unicode: %s", LogUTF8Str(py_owner));
             LogMsg(DEBUG, messageStr);
         }
         else
@@ -6340,7 +6564,7 @@ static PyObject *ibm_db_column_privileges(PyObject *self, PyObject *args)
         if (PyString_Check(py_table_name) || PyUnicode_Check(py_table_name))
         {
             py_table_name = PyUnicode_FromObject(py_table_name);
-            snprintf(messageStr, sizeof(messageStr), "Converted py_table_name to Unicode: %s", PyUnicode_AsUTF8(py_table_name));
+            snprintf(messageStr, sizeof(messageStr), "Converted py_table_name to Unicode: %s", LogUTF8Str(py_table_name));
             LogMsg(DEBUG, messageStr);
         }
         else
@@ -6358,7 +6582,7 @@ static PyObject *ibm_db_column_privileges(PyObject *self, PyObject *args)
         if (PyString_Check(py_column_name) || PyUnicode_Check(py_column_name))
         {
             py_column_name = PyUnicode_FromObject(py_column_name);
-            snprintf(messageStr, sizeof(messageStr), "Converted py_column_name to Unicode: %s", PyUnicode_AsUTF8(py_column_name));
+            snprintf(messageStr, sizeof(messageStr), "Converted py_column_name to Unicode: %s", LogUTF8Str(py_column_name));
             LogMsg(DEBUG, messageStr);
         }
         else
@@ -6417,13 +6641,29 @@ static PyObject *ibm_db_column_privileges(PyObject *self, PyObject *args)
             Py_RETURN_FALSE;
         }
         if (py_qualifier && py_qualifier != Py_None)
+        {
             qualifier = getUnicodeDataAsSQLWCHAR(py_qualifier, &isNewBuffer, NULL);
+            if (qualifier == NULL)
+                goto conversion_error;
+        }
         if (py_owner && py_owner != Py_None)
+        {
             owner = getUnicodeDataAsSQLWCHAR(py_owner, &isNewBuffer, NULL);
+            if (owner == NULL)
+                goto conversion_error;
+        }
         if (py_table_name && py_table_name != Py_None)
+        {
             table_name = getUnicodeDataAsSQLWCHAR(py_table_name, &isNewBuffer, NULL);
+            if (table_name == NULL)
+                goto conversion_error;
+        }
         if (py_column_name && py_column_name != Py_None)
+        {
             column_name = getUnicodeDataAsSQLWCHAR(py_column_name, &isNewBuffer, NULL);
+            if (column_name == NULL)
+                goto conversion_error;
+        }
 
         snprintf(messageStr, sizeof(messageStr), "Calling SQLColumnPrivilegesW: qualifier=%s, owner=%s, table_name=%s, column_name=%s",
                  qualifier ? (char *)qualifier : "NULL",
@@ -6471,6 +6711,28 @@ static PyObject *ibm_db_column_privileges(PyObject *self, PyObject *args)
         Py_XDECREF(py_column_name);
         LogMsg(INFO, "exit column_privileges()");
         return (PyObject *)stmt_res;
+
+conversion_error:
+        /* A str argument could not be converted (for example one holding a
+         * lone surrogate). Its exception is left set. */
+        if (isNewBuffer)
+        {
+            if (qualifier)
+                PyMem_Del(qualifier);
+            if (owner)
+                PyMem_Del(owner);
+            if (table_name)
+                PyMem_Del(table_name);
+            if (column_name)
+                PyMem_Del(column_name);
+        }
+        Py_XDECREF(py_qualifier);
+        Py_XDECREF(py_owner);
+        Py_XDECREF(py_table_name);
+        Py_XDECREF(py_column_name);
+        Py_DECREF(stmt_res);
+        LogMsg(INFO, "exit column_privileges()");
+        return NULL;
     }
     else
     {
@@ -6689,13 +6951,29 @@ static PyObject *ibm_db_columns(PyObject *self, PyObject *args)
         }
 
         if (py_qualifier && py_qualifier != Py_None)
+        {
             qualifier = getUnicodeDataAsSQLWCHAR(py_qualifier, &isNewBuffer, NULL);
+            if (qualifier == NULL)
+                goto conversion_error;
+        }
         if (py_owner && py_owner != Py_None)
+        {
             owner = getUnicodeDataAsSQLWCHAR(py_owner, &isNewBuffer, NULL);
+            if (owner == NULL)
+                goto conversion_error;
+        }
         if (py_table_name && py_table_name != Py_None)
+        {
             table_name = getUnicodeDataAsSQLWCHAR(py_table_name, &isNewBuffer, NULL);
+            if (table_name == NULL)
+                goto conversion_error;
+        }
         if (py_column_name && py_column_name != Py_None)
+        {
             column_name = getUnicodeDataAsSQLWCHAR(py_column_name, &isNewBuffer, NULL);
+            if (column_name == NULL)
+                goto conversion_error;
+        }
 
         snprintf(messageStr, sizeof(messageStr),
                  "SQL buffers: qualifier=%p, owner=%p, table_name=%p, column_name=%p, isNewBuffer=%d",
@@ -6742,6 +7020,28 @@ static PyObject *ibm_db_columns(PyObject *self, PyObject *args)
         Py_INCREF(Py_None);
         LogMsg(INFO, "exit columns()");
         return (PyObject *)stmt_res;
+
+conversion_error:
+        /* A str argument could not be converted (for example one holding a
+         * lone surrogate). Its exception is left set. */
+        if (isNewBuffer)
+        {
+            if (qualifier)
+                PyMem_Del(qualifier);
+            if (owner)
+                PyMem_Del(owner);
+            if (table_name)
+                PyMem_Del(table_name);
+            if (column_name)
+                PyMem_Del(column_name);
+        }
+        Py_XDECREF(py_qualifier);
+        Py_XDECREF(py_owner);
+        Py_XDECREF(py_table_name);
+        Py_XDECREF(py_column_name);
+        Py_DECREF(stmt_res);
+        LogMsg(INFO, "exit columns()");
+        return NULL;
     }
     else
     {
@@ -7011,17 +7311,41 @@ static PyObject *ibm_db_foreign_keys(PyObject *self, PyObject *args)
         }
 
         if (py_pk_qualifier && py_pk_qualifier != Py_None)
+        {
             pk_qualifier = getUnicodeDataAsSQLWCHAR(py_pk_qualifier, &isNewBuffer, NULL);
+            if (pk_qualifier == NULL)
+                goto conversion_error;
+        }
         if (py_pk_owner && py_pk_owner != Py_None)
+        {
             pk_owner = getUnicodeDataAsSQLWCHAR(py_pk_owner, &isNewBuffer, NULL);
+            if (pk_owner == NULL)
+                goto conversion_error;
+        }
         if (py_pk_table_name && py_pk_table_name != Py_None)
+        {
             pk_table_name = getUnicodeDataAsSQLWCHAR(py_pk_table_name, &isNewBuffer, NULL);
+            if (pk_table_name == NULL)
+                goto conversion_error;
+        }
         if (py_fk_qualifier && py_fk_qualifier != Py_None)
+        {
             fk_qualifier = getUnicodeDataAsSQLWCHAR(py_fk_qualifier, &isNewBuffer, NULL);
+            if (fk_qualifier == NULL)
+                goto conversion_error;
+        }
         if (py_fk_owner && py_fk_owner != Py_None)
+        {
             fk_owner = getUnicodeDataAsSQLWCHAR(py_fk_owner, &isNewBuffer, NULL);
+            if (fk_owner == NULL)
+                goto conversion_error;
+        }
         if (py_fk_table_name && py_fk_table_name != Py_None)
+        {
             fk_table_name = getUnicodeDataAsSQLWCHAR(py_fk_table_name, &isNewBuffer, NULL);
+            if (fk_table_name == NULL)
+                goto conversion_error;
+        }
         snprintf(messageStr, sizeof(messageStr), "Calling SQLForeignKeysW with parameters: pk_qualifier=%p, pk_owner=%p, pk_table_name=%p, fk_qualifier=%p, fk_owner=%p, fk_table_name=%p",
                  (void *)pk_qualifier, (void *)pk_owner, (void *)pk_table_name,
                  (void *)fk_qualifier, (void *)fk_owner, (void *)fk_table_name);
@@ -7070,6 +7394,34 @@ static PyObject *ibm_db_foreign_keys(PyObject *self, PyObject *args)
         Py_XDECREF(py_fk_table_name);
         LogMsg(INFO, "exit foreign_keys()");
         return (PyObject *)stmt_res;
+
+conversion_error:
+        /* A str argument could not be converted (for example one holding a
+         * lone surrogate). Its exception is left set. */
+        if (isNewBuffer)
+        {
+            if (pk_qualifier)
+                PyMem_Del(pk_qualifier);
+            if (pk_owner)
+                PyMem_Del(pk_owner);
+            if (pk_table_name)
+                PyMem_Del(pk_table_name);
+            if (fk_qualifier)
+                PyMem_Del(fk_qualifier);
+            if (fk_owner)
+                PyMem_Del(fk_owner);
+            if (fk_table_name)
+                PyMem_Del(fk_table_name);
+        }
+        Py_XDECREF(py_pk_qualifier);
+        Py_XDECREF(py_pk_owner);
+        Py_XDECREF(py_pk_table_name);
+        Py_XDECREF(py_fk_qualifier);
+        Py_XDECREF(py_fk_owner);
+        Py_XDECREF(py_fk_table_name);
+        Py_DECREF(stmt_res);
+        LogMsg(INFO, "exit foreign_keys()");
+        return NULL;
     }
     else
     {
@@ -7152,7 +7504,7 @@ static PyObject *ibm_db_primary_keys(PyObject *self, PyObject *args)
         if (PyString_Check(py_qualifier) || PyUnicode_Check(py_qualifier))
         {
             py_qualifier = PyUnicode_FromObject(py_qualifier);
-            snprintf(messageStr, sizeof(messageStr), "Converted qualifier to Unicode: %s", PyUnicode_AsUTF8(py_qualifier));
+            snprintf(messageStr, sizeof(messageStr), "Converted qualifier to Unicode: %s", LogUTF8Str(py_qualifier));
             LogMsg(DEBUG, messageStr);
         }
         else
@@ -7168,7 +7520,7 @@ static PyObject *ibm_db_primary_keys(PyObject *self, PyObject *args)
         if (PyString_Check(py_owner) || PyUnicode_Check(py_owner))
         {
             py_owner = PyUnicode_FromObject(py_owner);
-            snprintf(messageStr, sizeof(messageStr), "Converted owner to Unicode: %s", PyUnicode_AsUTF8(py_owner));
+            snprintf(messageStr, sizeof(messageStr), "Converted owner to Unicode: %s", LogUTF8Str(py_owner));
             LogMsg(DEBUG, messageStr);
         }
         else
@@ -7185,7 +7537,7 @@ static PyObject *ibm_db_primary_keys(PyObject *self, PyObject *args)
         if (PyString_Check(py_table_name) || PyUnicode_Check(py_table_name))
         {
             py_table_name = PyUnicode_FromObject(py_table_name);
-            snprintf(messageStr, sizeof(messageStr), "Converted table_name to Unicode: %s", PyUnicode_AsUTF8(py_table_name));
+            snprintf(messageStr, sizeof(messageStr), "Converted table_name to Unicode: %s", LogUTF8Str(py_table_name));
             LogMsg(DEBUG, messageStr);
         }
         else
@@ -7243,11 +7595,23 @@ static PyObject *ibm_db_primary_keys(PyObject *self, PyObject *args)
             Py_RETURN_FALSE;
         }
         if (py_qualifier && py_qualifier != Py_None)
+        {
             qualifier = getUnicodeDataAsSQLWCHAR(py_qualifier, &isNewBuffer, NULL);
+            if (qualifier == NULL)
+                goto conversion_error;
+        }
         if (py_owner && py_owner != Py_None)
+        {
             owner = getUnicodeDataAsSQLWCHAR(py_owner, &isNewBuffer, NULL);
+            if (owner == NULL)
+                goto conversion_error;
+        }
         if (py_table_name && py_table_name != Py_None)
+        {
             table_name = getUnicodeDataAsSQLWCHAR(py_table_name, &isNewBuffer, NULL);
+            if (table_name == NULL)
+                goto conversion_error;
+        }
 
         Py_BEGIN_ALLOW_THREADS;
         rc = SQLPrimaryKeysW((SQLHSTMT)stmt_res->hstmt, qualifier, SQL_NTS,
@@ -7283,6 +7647,25 @@ static PyObject *ibm_db_primary_keys(PyObject *self, PyObject *args)
         Py_XDECREF(py_table_name);
         LogMsg(INFO, "exit primary_keys()");
         return (PyObject *)stmt_res;
+
+conversion_error:
+        /* A str argument could not be converted (for example one holding a
+         * lone surrogate). Its exception is left set. */
+        if (isNewBuffer)
+        {
+            if (qualifier)
+                PyMem_Del(qualifier);
+            if (owner)
+                PyMem_Del(owner);
+            if (table_name)
+                PyMem_Del(table_name);
+        }
+        Py_XDECREF(py_qualifier);
+        Py_XDECREF(py_owner);
+        Py_XDECREF(py_table_name);
+        Py_DECREF(stmt_res);
+        LogMsg(INFO, "exit primary_keys()");
+        return NULL;
     }
     else
     {
@@ -7402,7 +7785,7 @@ static PyObject *ibm_db_procedure_columns(PyObject *self, PyObject *args)
         if (PyString_Check(py_qualifier) || PyUnicode_Check(py_qualifier))
         {
             py_qualifier = PyUnicode_FromObject(py_qualifier);
-            snprintf(messageStr, sizeof(messageStr), "Converted qualifier to Unicode: %s", PyUnicode_AsUTF8(py_qualifier));
+            snprintf(messageStr, sizeof(messageStr), "Converted qualifier to Unicode: %s", LogUTF8Str(py_qualifier));
             LogMsg(DEBUG, messageStr);
         }
         else
@@ -7418,7 +7801,7 @@ static PyObject *ibm_db_procedure_columns(PyObject *self, PyObject *args)
         if (PyString_Check(py_owner) || PyUnicode_Check(py_owner))
         {
             py_owner = PyUnicode_FromObject(py_owner);
-            snprintf(messageStr, sizeof(messageStr), "Converted owner to Unicode: %s", PyUnicode_AsUTF8(py_owner));
+            snprintf(messageStr, sizeof(messageStr), "Converted owner to Unicode: %s", LogUTF8Str(py_owner));
             LogMsg(DEBUG, messageStr);
         }
         else
@@ -7435,7 +7818,7 @@ static PyObject *ibm_db_procedure_columns(PyObject *self, PyObject *args)
         if (PyString_Check(py_proc_name) || PyUnicode_Check(py_proc_name))
         {
             py_proc_name = PyUnicode_FromObject(py_proc_name);
-            snprintf(messageStr, sizeof(messageStr), "Converted proc_name to Unicode: %s", PyUnicode_AsUTF8(py_proc_name));
+            snprintf(messageStr, sizeof(messageStr), "Converted proc_name to Unicode: %s", LogUTF8Str(py_proc_name));
             LogMsg(DEBUG, messageStr);
         }
         else
@@ -7453,7 +7836,7 @@ static PyObject *ibm_db_procedure_columns(PyObject *self, PyObject *args)
         if (PyString_Check(py_column_name) || PyUnicode_Check(py_column_name))
         {
             py_column_name = PyUnicode_FromObject(py_column_name);
-            snprintf(messageStr, sizeof(messageStr), "Converted column_name to Unicode: %s", PyUnicode_AsUTF8(py_column_name));
+            snprintf(messageStr, sizeof(messageStr), "Converted column_name to Unicode: %s", LogUTF8Str(py_column_name));
             LogMsg(DEBUG, messageStr);
         }
         else
@@ -7516,13 +7899,29 @@ static PyObject *ibm_db_procedure_columns(PyObject *self, PyObject *args)
             Py_RETURN_FALSE;
         }
         if (py_qualifier && py_qualifier != Py_None)
+        {
             qualifier = getUnicodeDataAsSQLWCHAR(py_qualifier, &isNewBuffer, NULL);
+            if (qualifier == NULL)
+                goto conversion_error;
+        }
         if (py_owner && py_owner != Py_None)
+        {
             owner = getUnicodeDataAsSQLWCHAR(py_owner, &isNewBuffer, NULL);
+            if (owner == NULL)
+                goto conversion_error;
+        }
         if (py_proc_name && py_proc_name != Py_None)
+        {
             proc_name = getUnicodeDataAsSQLWCHAR(py_proc_name, &isNewBuffer, NULL);
+            if (proc_name == NULL)
+                goto conversion_error;
+        }
         if (py_column_name && py_column_name != Py_None)
+        {
             column_name = getUnicodeDataAsSQLWCHAR(py_column_name, &isNewBuffer, NULL);
+            if (column_name == NULL)
+                goto conversion_error;
+        }
 
         Py_BEGIN_ALLOW_THREADS;
         rc = SQLProcedureColumnsW((SQLHSTMT)stmt_res->hstmt, qualifier, SQL_NTS,
@@ -7562,6 +7961,28 @@ static PyObject *ibm_db_procedure_columns(PyObject *self, PyObject *args)
         Py_XDECREF(py_column_name);
         LogMsg(INFO, "exit procedure_columns()");
         return (PyObject *)stmt_res;
+
+conversion_error:
+        /* A str argument could not be converted (for example one holding a
+         * lone surrogate). Its exception is left set. */
+        if (isNewBuffer)
+        {
+            if (qualifier)
+                PyMem_Del(qualifier);
+            if (owner)
+                PyMem_Del(owner);
+            if (proc_name)
+                PyMem_Del(proc_name);
+            if (column_name)
+                PyMem_Del(column_name);
+        }
+        Py_XDECREF(py_qualifier);
+        Py_XDECREF(py_owner);
+        Py_XDECREF(py_proc_name);
+        Py_XDECREF(py_column_name);
+        Py_DECREF(stmt_res);
+        LogMsg(INFO, "exit procedure_columns()");
+        return NULL;
     }
     else
     {
@@ -7647,7 +8068,7 @@ static PyObject *ibm_db_procedures(PyObject *self, PyObject *args)
         if (PyString_Check(py_qualifier) || PyUnicode_Check(py_qualifier))
         {
             py_qualifier = PyUnicode_FromObject(py_qualifier);
-            snprintf(messageStr, sizeof(messageStr), "Converted qualifier to Unicode: %s", PyUnicode_AsUTF8(py_qualifier));
+            snprintf(messageStr, sizeof(messageStr), "Converted qualifier to Unicode: %s", LogUTF8Str(py_qualifier));
             LogMsg(DEBUG, messageStr);
         }
         else
@@ -7663,7 +8084,7 @@ static PyObject *ibm_db_procedures(PyObject *self, PyObject *args)
         if (PyString_Check(py_owner) || PyUnicode_Check(py_owner))
         {
             py_owner = PyUnicode_FromObject(py_owner);
-            snprintf(messageStr, sizeof(messageStr), "Converted owner to Unicode: %s", PyUnicode_AsUTF8(py_owner));
+            snprintf(messageStr, sizeof(messageStr), "Converted owner to Unicode: %s", LogUTF8Str(py_owner));
             LogMsg(DEBUG, messageStr);
         }
         else
@@ -7680,7 +8101,7 @@ static PyObject *ibm_db_procedures(PyObject *self, PyObject *args)
         if (PyString_Check(py_proc_name) || PyUnicode_Check(py_proc_name))
         {
             py_proc_name = PyUnicode_FromObject(py_proc_name);
-            snprintf(messageStr, sizeof(messageStr), "Converted proc_name to Unicode: %s", PyUnicode_AsUTF8(py_proc_name));
+            snprintf(messageStr, sizeof(messageStr), "Converted proc_name to Unicode: %s", LogUTF8Str(py_proc_name));
             LogMsg(DEBUG, messageStr);
         }
         else
@@ -7740,11 +8161,23 @@ static PyObject *ibm_db_procedures(PyObject *self, PyObject *args)
             Py_RETURN_FALSE;
         }
         if (py_qualifier && py_qualifier != Py_None)
+        {
             qualifier = getUnicodeDataAsSQLWCHAR(py_qualifier, &isNewBuffer, NULL);
+            if (qualifier == NULL)
+                goto conversion_error;
+        }
         if (py_owner && py_owner != Py_None)
+        {
             owner = getUnicodeDataAsSQLWCHAR(py_owner, &isNewBuffer, NULL);
+            if (owner == NULL)
+                goto conversion_error;
+        }
         if (py_proc_name && py_proc_name != Py_None)
+        {
             proc_name = getUnicodeDataAsSQLWCHAR(py_proc_name, &isNewBuffer, NULL);
+            if (proc_name == NULL)
+                goto conversion_error;
+        }
 
         Py_BEGIN_ALLOW_THREADS;
         rc = SQLProceduresW((SQLHSTMT)stmt_res->hstmt, qualifier, SQL_NTS, owner,
@@ -7779,6 +8212,25 @@ static PyObject *ibm_db_procedures(PyObject *self, PyObject *args)
         Py_XDECREF(py_proc_name);
         LogMsg(INFO, "exit procedures()");
         return (PyObject *)stmt_res;
+
+conversion_error:
+        /* A str argument could not be converted (for example one holding a
+         * lone surrogate). Its exception is left set. */
+        if (isNewBuffer)
+        {
+            if (qualifier)
+                PyMem_Del(qualifier);
+            if (owner)
+                PyMem_Del(owner);
+            if (proc_name)
+                PyMem_Del(proc_name);
+        }
+        Py_XDECREF(py_qualifier);
+        Py_XDECREF(py_owner);
+        Py_XDECREF(py_proc_name);
+        Py_DECREF(stmt_res);
+        LogMsg(INFO, "exit procedures()");
+        return NULL;
     }
     else
     {
@@ -7911,7 +8363,7 @@ static PyObject *ibm_db_special_columns(PyObject *self, PyObject *args)
         if (PyString_Check(py_qualifier) || PyUnicode_Check(py_qualifier))
         {
             py_qualifier = PyUnicode_FromObject(py_qualifier);
-            snprintf(messageStr, sizeof(messageStr), "Converted qualifier to Unicode: %s", PyUnicode_AsUTF8(py_qualifier));
+            snprintf(messageStr, sizeof(messageStr), "Converted qualifier to Unicode: %s", LogUTF8Str(py_qualifier));
             LogMsg(DEBUG, messageStr);
         }
         else
@@ -7927,7 +8379,7 @@ static PyObject *ibm_db_special_columns(PyObject *self, PyObject *args)
         if (PyString_Check(py_owner) || PyUnicode_Check(py_owner))
         {
             py_owner = PyUnicode_FromObject(py_owner);
-            snprintf(messageStr, sizeof(messageStr), "Converted owner to Unicode: %s", PyUnicode_AsUTF8(py_owner));
+            snprintf(messageStr, sizeof(messageStr), "Converted owner to Unicode: %s", LogUTF8Str(py_owner));
             LogMsg(DEBUG, messageStr);
         }
         else
@@ -7944,7 +8396,7 @@ static PyObject *ibm_db_special_columns(PyObject *self, PyObject *args)
         if (PyString_Check(py_table_name) || PyUnicode_Check(py_table_name))
         {
             py_table_name = PyUnicode_FromObject(py_table_name);
-            snprintf(messageStr, sizeof(messageStr), "Converted table_name to Unicode: %s", PyUnicode_AsUTF8(py_table_name));
+            snprintf(messageStr, sizeof(messageStr), "Converted table_name to Unicode: %s", LogUTF8Str(py_table_name));
             LogMsg(DEBUG, messageStr);
         }
         else
@@ -8002,11 +8454,23 @@ static PyObject *ibm_db_special_columns(PyObject *self, PyObject *args)
             Py_RETURN_FALSE;
         }
         if (py_qualifier && py_qualifier != Py_None)
+        {
             qualifier = getUnicodeDataAsSQLWCHAR(py_qualifier, &isNewBuffer, NULL);
+            if (qualifier == NULL)
+                goto conversion_error;
+        }
         if (py_owner && py_owner != Py_None)
+        {
             owner = getUnicodeDataAsSQLWCHAR(py_owner, &isNewBuffer, NULL);
+            if (owner == NULL)
+                goto conversion_error;
+        }
         if (py_table_name && py_table_name != Py_None)
+        {
             table_name = getUnicodeDataAsSQLWCHAR(py_table_name, &isNewBuffer, NULL);
+            if (table_name == NULL)
+                goto conversion_error;
+        }
 
         Py_BEGIN_ALLOW_THREADS;
         rc = SQLSpecialColumnsW((SQLHSTMT)stmt_res->hstmt, SQL_BEST_ROWID,
@@ -8042,6 +8506,25 @@ static PyObject *ibm_db_special_columns(PyObject *self, PyObject *args)
         Py_XDECREF(py_table_name);
         LogMsg(INFO, "exit special_columns()");
         return (PyObject *)stmt_res;
+
+conversion_error:
+        /* A str argument could not be converted (for example one holding a
+         * lone surrogate). Its exception is left set. */
+        if (isNewBuffer)
+        {
+            if (qualifier)
+                PyMem_Del(qualifier);
+            if (owner)
+                PyMem_Del(owner);
+            if (table_name)
+                PyMem_Del(table_name);
+        }
+        Py_XDECREF(py_qualifier);
+        Py_XDECREF(py_owner);
+        Py_XDECREF(py_table_name);
+        Py_DECREF(stmt_res);
+        LogMsg(INFO, "exit special_columns()");
+        return NULL;
     }
     else
     {
@@ -8168,7 +8651,7 @@ static PyObject *ibm_db_statistics(PyObject *self, PyObject *args)
         if (PyString_Check(py_qualifier) || PyUnicode_Check(py_qualifier))
         {
             py_qualifier = PyUnicode_FromObject(py_qualifier);
-            snprintf(messageStr, sizeof(messageStr), "Converted qualifier to Unicode: %s", PyUnicode_AsUTF8(py_qualifier));
+            snprintf(messageStr, sizeof(messageStr), "Converted qualifier to Unicode: %s", LogUTF8Str(py_qualifier));
             LogMsg(DEBUG, messageStr);
         }
         else
@@ -8184,7 +8667,7 @@ static PyObject *ibm_db_statistics(PyObject *self, PyObject *args)
         if (PyString_Check(py_owner) || PyUnicode_Check(py_owner))
         {
             py_owner = PyUnicode_FromObject(py_owner);
-            snprintf(messageStr, sizeof(messageStr), "Converted owner to Unicode: %s", PyUnicode_AsUTF8(py_owner));
+            snprintf(messageStr, sizeof(messageStr), "Converted owner to Unicode: %s", LogUTF8Str(py_owner));
             LogMsg(DEBUG, messageStr);
         }
         else
@@ -8201,7 +8684,7 @@ static PyObject *ibm_db_statistics(PyObject *self, PyObject *args)
         if (PyString_Check(py_table_name) || PyUnicode_Check(py_table_name))
         {
             py_table_name = PyUnicode_FromObject(py_table_name);
-            snprintf(messageStr, sizeof(messageStr), "Converted table_name to Unicode: %s", PyUnicode_AsUTF8(py_table_name));
+            snprintf(messageStr, sizeof(messageStr), "Converted table_name to Unicode: %s", LogUTF8Str(py_table_name));
             LogMsg(DEBUG, messageStr);
         }
         else
@@ -8281,11 +8764,23 @@ static PyObject *ibm_db_statistics(PyObject *self, PyObject *args)
             Py_RETURN_FALSE;
         }
         if (py_qualifier && py_qualifier != Py_None)
+        {
             qualifier = getUnicodeDataAsSQLWCHAR(py_qualifier, &isNewBuffer, NULL);
+            if (qualifier == NULL)
+                goto conversion_error;
+        }
         if (py_owner && py_owner != Py_None)
+        {
             owner = getUnicodeDataAsSQLWCHAR(py_owner, &isNewBuffer, NULL);
+            if (owner == NULL)
+                goto conversion_error;
+        }
         if (py_table_name && py_table_name != Py_None)
+        {
             table_name = getUnicodeDataAsSQLWCHAR(py_table_name, &isNewBuffer, NULL);
+            if (table_name == NULL)
+                goto conversion_error;
+        }
 
         Py_BEGIN_ALLOW_THREADS;
         rc = SQLStatisticsW((SQLHSTMT)stmt_res->hstmt, qualifier, SQL_NTS, owner,
@@ -8320,6 +8815,25 @@ static PyObject *ibm_db_statistics(PyObject *self, PyObject *args)
         Py_XDECREF(py_table_name);
         LogMsg(INFO, "exit statistics()");
         return (PyObject *)stmt_res;
+
+conversion_error:
+        /* A str argument could not be converted (for example one holding a
+         * lone surrogate). Its exception is left set. */
+        if (isNewBuffer)
+        {
+            if (qualifier)
+                PyMem_Del(qualifier);
+            if (owner)
+                PyMem_Del(owner);
+            if (table_name)
+                PyMem_Del(table_name);
+        }
+        Py_XDECREF(py_qualifier);
+        Py_XDECREF(py_owner);
+        Py_XDECREF(py_table_name);
+        Py_DECREF(stmt_res);
+        LogMsg(INFO, "exit statistics()");
+        return NULL;
     }
     else
     {
@@ -8404,7 +8918,7 @@ static PyObject *ibm_db_table_privileges(PyObject *self, PyObject *args)
         if (PyString_Check(py_qualifier) || PyUnicode_Check(py_qualifier))
         {
             py_qualifier = PyUnicode_FromObject(py_qualifier);
-            snprintf(messageStr, sizeof(messageStr), "Converted qualifier to Unicode: %s", PyUnicode_AsUTF8(py_qualifier));
+            snprintf(messageStr, sizeof(messageStr), "Converted qualifier to Unicode: %s", LogUTF8Str(py_qualifier));
             LogMsg(DEBUG, messageStr);
         }
         else
@@ -8420,7 +8934,7 @@ static PyObject *ibm_db_table_privileges(PyObject *self, PyObject *args)
         if (PyString_Check(py_owner) || PyUnicode_Check(py_owner))
         {
             py_owner = PyUnicode_FromObject(py_owner);
-            snprintf(messageStr, sizeof(messageStr), "Converted owner to Unicode: %s", PyUnicode_AsUTF8(py_owner));
+            snprintf(messageStr, sizeof(messageStr), "Converted owner to Unicode: %s", LogUTF8Str(py_owner));
             LogMsg(DEBUG, messageStr);
         }
         else
@@ -8437,7 +8951,7 @@ static PyObject *ibm_db_table_privileges(PyObject *self, PyObject *args)
         if (PyString_Check(py_table_name) || PyUnicode_Check(py_table_name))
         {
             py_table_name = PyUnicode_FromObject(py_table_name);
-            snprintf(messageStr, sizeof(messageStr), "Converted table_name to Unicode: %s", PyUnicode_AsUTF8(py_table_name));
+            snprintf(messageStr, sizeof(messageStr), "Converted table_name to Unicode: %s", LogUTF8Str(py_table_name));
             LogMsg(DEBUG, messageStr);
         }
         else
@@ -8496,11 +9010,23 @@ static PyObject *ibm_db_table_privileges(PyObject *self, PyObject *args)
             Py_RETURN_FALSE;
         }
         if (py_qualifier && py_qualifier != Py_None)
+        {
             qualifier = getUnicodeDataAsSQLWCHAR(py_qualifier, &isNewBuffer, NULL);
+            if (qualifier == NULL)
+                goto conversion_error;
+        }
         if (py_owner && py_owner != Py_None)
+        {
             owner = getUnicodeDataAsSQLWCHAR(py_owner, &isNewBuffer, NULL);
+            if (owner == NULL)
+                goto conversion_error;
+        }
         if (py_table_name && py_table_name != Py_None)
+        {
             table_name = getUnicodeDataAsSQLWCHAR(py_table_name, &isNewBuffer, NULL);
+            if (table_name == NULL)
+                goto conversion_error;
+        }
 
         Py_BEGIN_ALLOW_THREADS;
         rc = SQLTablePrivilegesW((SQLHSTMT)stmt_res->hstmt, qualifier, SQL_NTS,
@@ -8535,6 +9061,25 @@ static PyObject *ibm_db_table_privileges(PyObject *self, PyObject *args)
         Py_XDECREF(py_table_name);
         LogMsg(INFO, "exit table_privileges()");
         return (PyObject *)stmt_res;
+
+conversion_error:
+        /* A str argument could not be converted (for example one holding a
+         * lone surrogate). Its exception is left set. */
+        if (isNewBuffer)
+        {
+            if (qualifier)
+                PyMem_Del(qualifier);
+            if (owner)
+                PyMem_Del(owner);
+            if (table_name)
+                PyMem_Del(table_name);
+        }
+        Py_XDECREF(py_qualifier);
+        Py_XDECREF(py_owner);
+        Py_XDECREF(py_table_name);
+        Py_DECREF(stmt_res);
+        LogMsg(INFO, "exit table_privileges()");
+        return NULL;
     }
     else
     {
@@ -8622,7 +9167,7 @@ static PyObject *ibm_db_tables(PyObject *self, PyObject *args)
         if (PyString_Check(py_qualifier) || PyUnicode_Check(py_qualifier))
         {
             py_qualifier = PyUnicode_FromObject(py_qualifier);
-            snprintf(messageStr, sizeof(messageStr), "Converted qualifier to Unicode: %s", PyUnicode_AsUTF8(py_qualifier));
+            snprintf(messageStr, sizeof(messageStr), "Converted qualifier to Unicode: %s", LogUTF8Str(py_qualifier));
             LogMsg(DEBUG, messageStr);
         }
         else
@@ -8638,7 +9183,7 @@ static PyObject *ibm_db_tables(PyObject *self, PyObject *args)
         if (PyString_Check(py_owner) || PyUnicode_Check(py_owner))
         {
             py_owner = PyUnicode_FromObject(py_owner);
-            snprintf(messageStr, sizeof(messageStr), "Converted owner to Unicode: %s", PyUnicode_AsUTF8(py_owner));
+            snprintf(messageStr, sizeof(messageStr), "Converted owner to Unicode: %s", LogUTF8Str(py_owner));
             LogMsg(DEBUG, messageStr);
         }
         else
@@ -8655,7 +9200,7 @@ static PyObject *ibm_db_tables(PyObject *self, PyObject *args)
         if (PyString_Check(py_table_name) || PyUnicode_Check(py_table_name))
         {
             py_table_name = PyUnicode_FromObject(py_table_name);
-            snprintf(messageStr, sizeof(messageStr), "Converted table_name to Unicode: %s", PyUnicode_AsUTF8(py_table_name));
+            snprintf(messageStr, sizeof(messageStr), "Converted table_name to Unicode: %s", LogUTF8Str(py_table_name));
             LogMsg(DEBUG, messageStr);
         }
         else
@@ -8673,7 +9218,7 @@ static PyObject *ibm_db_tables(PyObject *self, PyObject *args)
         if (PyString_Check(py_table_type) || PyUnicode_Check(py_table_type))
         {
             py_table_type = PyUnicode_FromObject(py_table_type);
-            snprintf(messageStr, sizeof(messageStr), "Converted table_type to Unicode: %s", PyUnicode_AsUTF8(py_table_type));
+            snprintf(messageStr, sizeof(messageStr), "Converted table_type to Unicode: %s", LogUTF8Str(py_table_type));
             LogMsg(DEBUG, messageStr);
         }
         else
@@ -8735,13 +9280,29 @@ static PyObject *ibm_db_tables(PyObject *self, PyObject *args)
             Py_RETURN_FALSE;
         }
         if (py_qualifier && py_qualifier != Py_None)
+        {
             qualifier = getUnicodeDataAsSQLWCHAR(py_qualifier, &isNewBuffer, NULL);
+            if (qualifier == NULL)
+                goto conversion_error;
+        }
         if (py_owner && py_owner != Py_None)
+        {
             owner = getUnicodeDataAsSQLWCHAR(py_owner, &isNewBuffer, NULL);
+            if (owner == NULL)
+                goto conversion_error;
+        }
         if (py_table_name && py_table_name != Py_None)
+        {
             table_name = getUnicodeDataAsSQLWCHAR(py_table_name, &isNewBuffer, NULL);
+            if (table_name == NULL)
+                goto conversion_error;
+        }
         if (py_table_type && py_table_type != Py_None)
+        {
             table_type = getUnicodeDataAsSQLWCHAR(py_table_type, &isNewBuffer, NULL);
+            if (table_type == NULL)
+                goto conversion_error;
+        }
 
         Py_BEGIN_ALLOW_THREADS;
         rc = SQLTablesW((SQLHSTMT)stmt_res->hstmt, qualifier, SQL_NTS, owner,
@@ -8780,6 +9341,28 @@ static PyObject *ibm_db_tables(PyObject *self, PyObject *args)
         Py_XDECREF(py_table_type);
         LogMsg(INFO, "exit tables()");
         return (PyObject *)stmt_res;
+
+conversion_error:
+        /* A str argument could not be converted (for example one holding a
+         * lone surrogate). Its exception is left set. */
+        if (isNewBuffer)
+        {
+            if (qualifier)
+                PyMem_Del(qualifier);
+            if (owner)
+                PyMem_Del(owner);
+            if (table_name)
+                PyMem_Del(table_name);
+            if (table_type)
+                PyMem_Del(table_type);
+        }
+        Py_XDECREF(py_qualifier);
+        Py_XDECREF(py_owner);
+        Py_XDECREF(py_table_name);
+        Py_XDECREF(py_table_type);
+        Py_DECREF(stmt_res);
+        LogMsg(INFO, "exit tables()");
+        return NULL;
     }
     else
     {
@@ -8931,7 +9514,9 @@ static int _python_ibm_db_do_prepare(SQLHANDLE hdbc, SQLWCHAR *stmt, int stmt_si
             return rc;
         }
     }
-    snprintf(messageStr, sizeof(messageStr), "Preparing SQL statement: %ls, size: %d", stmt, stmt_size);
+    /* The caller logs the statement text. SQLWCHAR is not wchar_t on most
+     * platforms, so it cannot be formatted with %ls here. */
+    snprintf(messageStr, sizeof(messageStr), "Preparing SQL statement, size: %d", stmt_size);
     LogMsg(DEBUG, messageStr);
     /* Prepare the stmt. The cursor type requested has already been set in
      * _python_ibm_db_assign_options
@@ -8941,17 +9526,18 @@ static int _python_ibm_db_do_prepare(SQLHANDLE hdbc, SQLWCHAR *stmt, int stmt_si
 #ifdef __MVS__
     rc = SQLPrepareW((SQLHSTMT)stmt_res->hstmt, stmt,
                      stmt_size * 2);
+    Py_END_ALLOW_THREADS;
     snprintf(messageStr, sizeof(messageStr), "SQLPrepareW called with: hstmt=%p, stmt=%p, stmt_size=%d, and returned rc: %d",
              (void *)stmt_res->hstmt, (void *)stmt, stmt_size * 2, rc);
     LogMsg(DEBUG, messageStr);
 #else
     rc = SQLPrepareW((SQLHSTMT)stmt_res->hstmt, stmt,
                      stmt_size);
+    Py_END_ALLOW_THREADS;
     snprintf(messageStr, sizeof(messageStr), "SQLPrepareW called with: hstmt=%p, stmt=%p, stmt_size=%d, and returned rc: %d",
              (void *)stmt_res->hstmt, (void *)stmt, stmt_size, rc);
     LogMsg(DEBUG, messageStr);
 #endif
-    Py_END_ALLOW_THREADS;
 
     if (sp_starts_with_call(stmt)) {
         stmt_res->is_stored_procedure = 1;
@@ -9110,9 +9696,9 @@ static PyObject *ibm_db_exec(PyObject *self, PyObject *args)
         /* returns the stat_handle back to the calling function */
         Py_BEGIN_ALLOW_THREADS;
         rc = SQLAllocHandle(SQL_HANDLE_STMT, conn_res->hdbc, &(stmt_res->hstmt));
+        Py_END_ALLOW_THREADS;
         snprintf(messageStr, sizeof(messageStr), "SQLAllocHandle result: rc = %d, stmt_res->hstmt: %p", rc, (void *)stmt_res->hstmt);
         LogMsg(DEBUG, messageStr);
-        Py_END_ALLOW_THREADS;
         if (rc == SQL_ERROR)
         {
             _python_ibm_db_check_sql_errors(conn_res->hdbc, SQL_HANDLE_DBC, rc, 1,
@@ -9140,6 +9726,18 @@ static PyObject *ibm_db_exec(PyObject *self, PyObject *args)
         if (py_stmt != NULL && py_stmt != Py_None)
         {
             stmt = getUnicodeDataAsSQLWCHAR(py_stmt, &isNewBuffer, NULL);
+            if (stmt == NULL)
+            {
+                LogMsg(ERROR, "Failed to convert py_stmt to SQLWCHAR");
+                Py_BEGIN_ALLOW_THREADS;
+                SQLFreeHandle(SQL_HANDLE_STMT, stmt_res->hstmt);
+                Py_END_ALLOW_THREADS;
+                stmt_res->hstmt = -1;
+                Py_DECREF((PyObject *)stmt_res);
+                Py_XDECREF(py_stmt);
+                PyMem_Del(return_str);
+                return NULL;
+            }
             snprintf(messageStr, sizeof(messageStr), "Converted py_stmt to SQLWCHAR. stmt: %p", (void *)stmt);
             LogMsg(DEBUG, messageStr);
         }
@@ -9163,9 +9761,9 @@ static PyObject *ibm_db_exec(PyObject *self, PyObject *args)
 
         Py_BEGIN_ALLOW_THREADS;
         rc = SQLExecDirectW((SQLHSTMT)stmt_res->hstmt, stmt, SQL_NTS);
+        Py_END_ALLOW_THREADS;
         snprintf(messageStr, sizeof(messageStr), "SQLExecDirectW result: rc = %d", rc);
         LogMsg(DEBUG, messageStr);
-        Py_END_ALLOW_THREADS;
         if (rc < SQL_SUCCESS)
         {
             _python_ibm_db_check_sql_errors(stmt_res->hstmt, SQL_HANDLE_STMT, -1,
@@ -9280,6 +9878,13 @@ static PyObject *ibm_db_free_result(PyObject *self, PyObject *args)
                 PyErr_Clear();
                 Py_RETURN_FALSE;
             }
+            /* SQL_CLOSE keeps column and parameter bindings. Drop them
+             * before freeing the buffers they point to.
+             */
+            Py_BEGIN_ALLOW_THREADS;
+            SQLFreeStmt((SQLHSTMT)stmt_res->hstmt, SQL_UNBIND);
+            SQLFreeStmt((SQLHSTMT)stmt_res->hstmt, SQL_RESET_PARAMS);
+            Py_END_ALLOW_THREADS;
         }
         _python_ibm_db_free_result_struct(stmt_res);
     }
@@ -9318,7 +9923,7 @@ static PyObject *_python_ibm_db_prepare_helper(conn_handle *conn_res, PyObject *
     LogMsg(DEBUG, messageStr);
     if (py_stmt != NULL && PyUnicode_Check(py_stmt))
     {
-        snprintf(messageStr, sizeof(messageStr), "Initial py_stmt: %s", PyUnicode_AsUTF8(py_stmt));
+        snprintf(messageStr, sizeof(messageStr), "Initial py_stmt: %s", LogUTF8Str(py_stmt));
         LogMsg(DEBUG, messageStr);
     }
     if (options != NULL && PyUnicode_Check(options))
@@ -9367,6 +9972,15 @@ static PyObject *_python_ibm_db_prepare_helper(conn_handle *conn_res, PyObject *
     if (py_stmt && py_stmt != Py_None)
     {
         stmt = getUnicodeDataAsSQLWCHAR(py_stmt, &isNewBuffer, NULL);
+        if (stmt == NULL)
+        {
+            LogMsg(ERROR, "Failed to convert py_stmt to SQLWCHAR");
+            /* No CLI statement handle has been allocated yet */
+            stmt_res->hstmt = -1;
+            Py_DECREF(stmt_res);
+            Py_XDECREF(py_stmt);
+            return NULL;
+        }
         snprintf(messageStr, sizeof(messageStr), "Allocated stmt buffer: %p, isNewBuffer: %d", (void *)stmt, isNewBuffer);
         LogMsg(DEBUG, messageStr);
     }
@@ -9385,10 +9999,7 @@ static PyObject *_python_ibm_db_prepare_helper(conn_handle *conn_res, PyObject *
         sprintf(error, "Statement Prepare Failed: %s", IBM_DB_G(__python_stmt_err_msg));
         LogMsg(ERROR, error);
         Py_XDECREF(py_stmt);
-        if (rc == OPTION_STMT_DRIVER_ERROR)
-        {
-            Py_DECREF(stmt_res);
-        }
+        Py_DECREF(stmt_res);
         return NULL;
     }
     Py_XDECREF(py_stmt);
@@ -9539,6 +10150,11 @@ static param_node *build_list(stmt_handle *stmt_res, int param_no, SQLSMALLINT d
     return tmp_curr;
 }
 
+/* Returned by _python_ibm_db_bind_data() when a str parameter cannot be
+ * converted (for example it holds a lone surrogate). The UnicodeEncodeError
+ * is left set, and the callers raise it instead of a "Binding Error". */
+#define BIND_CONVERSION_ERROR (-12)
+
 /*    static int _python_ibm_db_bind_data( stmt_handle *stmt_res, param_node *curr, PyObject *bind_data )
  */
 static int _python_ibm_db_bind_data(stmt_handle *stmt_res, param_node *curr, PyObject *bind_data)
@@ -9623,6 +10239,7 @@ static int _python_ibm_db_bind_data(stmt_handle *stmt_res, param_node *curr, PyO
         return rc;
     }
 
+    curr->svalue_stride = 0;
     type = TYPE(bind_data);
     snprintf(messageStr, sizeof(messageStr), "Initial bind_data type: %d", type);
     LogMsg(DEBUG, messageStr);
@@ -9665,11 +10282,44 @@ static int _python_ibm_db_bind_data(stmt_handle *stmt_res, param_node *curr, PyO
             {
                 char *svalue = NULL;
                 Py_ssize_t n = PyList_Size(bind_data);
+                SQLINTEGER buf_len = MAX_PRECISION;
                 snprintf(messageStr, sizeof(messageStr), "PYTHON_LIST detected with size: %zd", n);
                 LogMsg(DEBUG, messageStr);
-                curr->svalue = (char *)ALLOC_N(char, (MAX_PRECISION) * (n));
+                /* Each item is bound as SQL_NTS, so its slot must hold the
+                 * longest item plus a terminator. */
+                for (i = 0; i < n; i++)
+                {
+                    item = PyList_GetItem(bind_data, i);
+                    if (TYPE(item) != PYTHON_NIL)
+                    {
+                        PyObject *str_item = PyObject_Str(item);
+#if PY_MAJOR_VERSION >= 3
+                        if (str_item != NULL)
+                        {
+                            PyObject *ascii_item = PyUnicode_AsASCIIString(str_item);
+                            Py_DECREF(str_item);
+                            str_item = ascii_item;
+                        }
+#endif
+                        if (str_item != NULL)
+                        {
+                            size_t item_len = strlen(PyBytes_AsString(str_item));
+                            if (item_len >= (size_t)buf_len)
+                            {
+                                buf_len = (SQLINTEGER)item_len + 1;
+                            }
+                            Py_DECREF(str_item);
+                        }
+                        else
+                        {
+                            PyErr_Clear();
+                        }
+                    }
+                }
+                curr->svalue = (char *)ALLOC_N(char, (buf_len) * (n));
+                curr->svalue_stride = buf_len;
                 curr->bind_indicator_array = (SQLINTEGER *)ALLOC_N(SQLINTEGER, n);
-                memset(curr->svalue, 0, MAX_PRECISION * n);
+                memset(curr->svalue, 0, buf_len * n);
                 for (i = 0; i < n; i++)
                 {
                     item = PyList_GetItem(bind_data, i);
@@ -9689,7 +10339,12 @@ static int _python_ibm_db_bind_data(stmt_handle *stmt_res, param_node *curr, PyO
 #endif
                         svalue = PyBytes_AsString(item);
                         curr->ivalue = strlen(svalue);
-                        memcpy(curr->svalue + (i * MAX_PRECISION), svalue, curr->ivalue);
+                        /* The item may have grown since the slots were sized */
+                        if (curr->ivalue >= (SQLUINTEGER)buf_len)
+                        {
+                            curr->ivalue = buf_len - 1;
+                        }
+                        memcpy(curr->svalue + (i * buf_len), svalue, curr->ivalue);
                         svalue = NULL;
                         snprintf(messageStr, sizeof(messageStr),
                                  "Processing list item index %d: svalue=%s, ivalue=%d", i, svalue, curr->ivalue);
@@ -9701,10 +10356,10 @@ static int _python_ibm_db_bind_data(stmt_handle *stmt_res, param_node *curr, PyO
                 Py_BEGIN_ALLOW_THREADS;
                 rc = SQLBindParameter(stmt_res->hstmt, curr->param_num,
                                       curr->param_type, SQL_C_CHAR, curr->data_type,
-                                      MAX_PRECISION, curr->scale, curr->svalue, MAX_PRECISION, &curr->bind_indicator_array[0]);
+                                      MAX_PRECISION, curr->scale, curr->svalue, buf_len, &curr->bind_indicator_array[0]);
                 Py_END_ALLOW_THREADS;
                 snprintf(messageStr, sizeof(messageStr), "Called SQLBindParameter with parameters: hstmt=%p, param_num=%d, param_type=%d, c_type=%d, data_type=%d, precision=%lu, scale=%d, svalue=%s, buffer_length=%lu, bind_indicator_array=%p and returned rc:%d",
-                         (void *)stmt_res->hstmt, curr->param_num, curr->param_type, SQL_C_CHAR, curr->data_type, (unsigned long)MAX_PRECISION, curr->scale, curr->svalue, (unsigned long)MAX_PRECISION, (void *)&curr->bind_indicator_array[0], rc);
+                         (void *)stmt_res->hstmt, curr->param_num, curr->param_type, SQL_C_CHAR, curr->data_type, (unsigned long)MAX_PRECISION, curr->scale, curr->svalue, (unsigned long)buf_len, (void *)&curr->bind_indicator_array[0], rc);
                 LogMsg(DEBUG, messageStr);
 #ifndef __MVS__
                 if (stmt_res->is_stored_procedure) {
@@ -9725,6 +10380,11 @@ static int _python_ibm_db_bind_data(stmt_handle *stmt_res, param_node *curr, PyO
 #if PY_MAJOR_VERSION >= 3
                 PyObject *tempobj2 = NULL;
 #endif
+                if (curr->svalue != NULL)
+                {
+                    PyMem_Del(curr->svalue);
+                    curr->svalue = NULL;
+                }
                 tempobj = PyObject_Str(bind_data);
 #if PY_MAJOR_VERSION >= 3
                 tempobj2 = PyUnicode_AsASCIIString(tempobj);
@@ -10112,13 +10772,22 @@ static int _python_ibm_db_bind_data(stmt_handle *stmt_res, param_node *curr, PyO
                 else
                 {
                     PyObject *unicode_item = NULL;
+                    /* Set while tmp_uvalue points into a buffer view that
+                     * Python owns; it is released, not freed, after the copy. */
+                    Py_buffer tmp_buffer;
+                    int tmp_buffer_held = 0;
                     if (PyObject_CheckBuffer(item) && (curr->data_type == SQL_BLOB ||
                                                        curr->data_type == SQL_BINARY ||
                                                        curr->data_type == SQL_VARBINARY))
                     {
 #if PY_MAJOR_VERSION >= 3
-                        Py_buffer tmp_buffer;
-                        PyObject_GetBuffer(item, &tmp_buffer, PyBUF_SIMPLE);
+                        if (PyObject_GetBuffer(item, &tmp_buffer, PyBUF_SIMPLE) != 0)
+                        {
+                            LogMsg(ERROR, "PyObject_GetBuffer failed for binary array element");
+                            PyErr_Clear();
+                            return SQL_ERROR;
+                        }
+                        tmp_buffer_held = 1;
                         tmp_uvalue = tmp_buffer.buf;
                         curr->ivalue = tmp_buffer.len;
 #else
@@ -10168,6 +10837,12 @@ static int _python_ibm_db_bind_data(stmt_handle *stmt_res, param_node *curr, PyO
                             item = unicode_item;
                         }
                         tmp_uvalue = getUnicodeDataAsSQLWCHAR(item, &isNewBuffer, &utf16Bytes);
+                        if (tmp_uvalue == NULL)
+                        {
+                            LogMsg(ERROR, "Failed to convert array element to SQLWCHAR");
+                            Py_XDECREF(unicode_item);
+                            return BIND_CONVERSION_ERROR;
+                        }
                         curr->ivalue = (int)utf16Bytes;
                         snprintf(messageStr, sizeof(messageStr), "Unicode data: tmp_uvalue=%p, ivalue=%d", (void *)tmp_uvalue, curr->ivalue);
                         LogMsg(DEBUG, messageStr);
@@ -10204,6 +10879,8 @@ static int _python_ibm_db_bind_data(stmt_handle *stmt_res, param_node *curr, PyO
                         size_t copy_len = (param_length <= curr->param_size)
                                           ? param_length : curr->param_size;
                         memcpy(dest_uvalue, tmp_uvalue, copy_len);
+                        /* Only the copied part is in the slot */
+                        param_length = (int)copy_len;
                         param_size = curr->param_size;
                     }
                     else if ((curr->data_type == SQL_BLOB || curr->data_type == SQL_BINARY ||
@@ -10226,7 +10903,14 @@ static int _python_ibm_db_bind_data(stmt_handle *stmt_res, param_node *curr, PyO
                         memcpy(dest_uvalue, tmp_uvalue, param_length);
                         param_size = curr->param_size;
                     }
-                    PyMem_Del(tmp_uvalue);
+                    if (tmp_buffer_held)
+                    {
+                        PyBuffer_Release(&tmp_buffer);
+                    }
+                    else
+                    {
+                        PyMem_Del(tmp_uvalue);
+                    }
                     Py_XDECREF(unicode_item);
                     snprintf(messageStr, sizeof(messageStr), "Memory copy results: dest_uvalue=%p, param_size=%d", (void *)dest_uvalue, param_size);
                     LogMsg(DEBUG, messageStr);
@@ -10331,9 +11015,9 @@ static int _python_ibm_db_bind_data(stmt_handle *stmt_res, param_node *curr, PyO
                         {
                             curr->bind_indicator_array[i] = param_length;
                         }
-                        if (dest_uvalue[20] == 'T')
+                        if (param_length > 10 * (int)sizeof(SQLWCHAR) && dest_uvalue[10] == (SQLWCHAR)'T')
                         {
-                            dest_uvalue[20] = ' ';
+                            dest_uvalue[10] = (SQLWCHAR)' ';
                         }
                         paramValuePtr = (SQLPOINTER)(curr->uvalue);
                         snprintf(messageStr, sizeof(messageStr), "Set bind_indicator_array[%d]=%d, valueType=%d, paramValuePtr=%p",
@@ -10421,9 +11105,29 @@ static int _python_ibm_db_bind_data(stmt_handle *stmt_res, param_node *curr, PyO
             {
 #if PY_MAJOR_VERSION >= 3
                 Py_buffer tmp_buffer;
-                PyObject_GetBuffer(bind_data, &tmp_buffer, PyBUF_SIMPLE);
-                curr->uvalue = tmp_buffer.buf;
+                if (PyObject_GetBuffer(bind_data, &tmp_buffer, PyBUF_SIMPLE) != 0)
+                {
+                    LogMsg(ERROR, "PyObject_GetBuffer failed for binary parameter");
+                    PyErr_Clear();
+                    return SQL_ERROR;
+                }
+                if (curr->uvalue != NULL) {
+                    PyMem_Del(curr->uvalue);
+                    curr->uvalue = NULL;
+                }
+                /* Copy the data so the view can be released here */
+                curr->uvalue = (SQLWCHAR *)ALLOC_N(char, tmp_buffer.len + 1);
+                if (curr->uvalue == NULL) {
+                    PyBuffer_Release(&tmp_buffer);
+                    LogMsg(ERROR, "Failed to allocate memory for binary parameter");
+                    PyErr_SetString(PyExc_MemoryError, "Failed to allocate memory for binary parameter");
+                    return SQL_ERROR;
+                }
+                memcpy(curr->uvalue, tmp_buffer.buf, tmp_buffer.len);
+                ((char *)curr->uvalue)[tmp_buffer.len] = '\0';
                 curr->ivalue = tmp_buffer.len;
+                isNewBuffer = 1;
+                PyBuffer_Release(&tmp_buffer);
                 snprintf(messageStr, sizeof(messageStr), "buffer: uvalue=%p, ivalue=%d", (void *)curr->uvalue, curr->ivalue);
                 LogMsg(DEBUG, messageStr);
 #else
@@ -10493,6 +11197,12 @@ static int _python_ibm_db_bind_data(stmt_handle *stmt_res, param_node *curr, PyO
                     bind_data = unicode_bind;
                 }
                 curr->uvalue = getUnicodeDataAsSQLWCHAR(bind_data, &isNewBuffer, &utf16Bytes);
+                if (curr->uvalue == NULL)
+                {
+                    LogMsg(ERROR, "Failed to convert parameter to SQLWCHAR");
+                    Py_XDECREF(unicode_bind);
+                    return BIND_CONVERSION_ERROR;
+                }
                 curr->ivalue = (int)utf16Bytes;
                 snprintf(messageStr, sizeof(messageStr), "New uvalue=%p, ivalue=%d", (void *)curr->uvalue, curr->ivalue);
                 LogMsg(DEBUG, messageStr);
@@ -10586,38 +11296,60 @@ static int _python_ibm_db_bind_data(stmt_handle *stmt_res, param_node *curr, PyO
                     LogMsg(DEBUG, messageStr);
                 }
             }
-            else if (param_length <= curr->param_size)
+            else if (param_length <= curr->param_size ||
+                     ((curr->param_type == SQL_PARAM_OUTPUT || curr->param_type == SQL_PARAM_INPUT_OUTPUT) &&
+                      curr->ivalue > (SQLUINTEGER)param_length))
             {
+                /* For OUTPUT and INPUT_OUTPUT parameters, curr->ivalue is the
+                 * BufferLength passed to SQLBindParameter, and the driver may write
+                 * that many bytes, so the buffer must be at least that large. */
                 SQLUINTEGER col_wchars = curr->param_size;
-                if (col_wchars == 0 || col_wchars > 1048576U)
+                size_t copy_bytes = param_length;
+                if (curr->data_type != SQL_BLOB && curr->data_type != SQL_BINARY &&
+                    curr->data_type != SQL_VARBINARY
+#ifndef PASE
+                    && curr->data_type != SQL_LONGVARBINARY
+#endif
+                    )
+                {
+                    copy_bytes += sizeof(SQLWCHAR);
+                }
+                int col_suspicious = (col_wchars == 0 || col_wchars > 1048576U);
+                /* An explicit size is the output capacity the caller asked for */
+                int size_requested = (curr->param_type == SQL_PARAM_OUTPUT || curr->param_type == SQL_PARAM_INPUT_OUTPUT) &&
+                                     curr->size != 0 && curr->ivalue > copy_bytes;
+                if (col_suspicious && !size_requested)
                 {
                     snprintf(messageStr, sizeof(messageStr), "Skipping wchar buffer resize for suspicious column size: %u", col_wchars);
                     LogMsg(DEBUG, messageStr);
+                    if ((curr->param_type == SQL_PARAM_OUTPUT || curr->param_type == SQL_PARAM_INPUT_OUTPUT) &&
+                        curr->ivalue > copy_bytes)
+                    {
+                        curr->ivalue = (SQLUINTEGER)copy_bytes;
+                        snprintf(messageStr, sizeof(messageStr), "Reduced ivalue to the bound buffer size: %u", curr->ivalue);
+                        LogMsg(DEBUG, messageStr);
+                    }
                 }
                 else
                 {
-                    SQLWCHAR *tmp = (SQLWCHAR *)ALLOC_N(SQLWCHAR, col_wchars + 1);
+                    size_t alloc_bytes = col_suspicious ? 0 : (col_wchars + 1) * sizeof(SQLWCHAR);
+                    if ((curr->param_type == SQL_PARAM_OUTPUT || curr->param_type == SQL_PARAM_INPUT_OUTPUT) &&
+                        (size_t)curr->ivalue + sizeof(SQLWCHAR) > alloc_bytes)
+                    {
+                        alloc_bytes = (size_t)curr->ivalue + sizeof(SQLWCHAR);
+                    }
+                    SQLWCHAR *tmp = (SQLWCHAR *)ALLOC_N(char, alloc_bytes);
                     if (tmp == NULL)
                     {
                         LogMsg(ERROR, "Failed to allocate resized buffer for parameter binding");
                         PyErr_SetString(PyExc_MemoryError, "Failed to allocate resized buffer for parameter binding");
                         return SQL_ERROR;
                     }
-                    memset(tmp, 0, (col_wchars + 1) * sizeof(SQLWCHAR));
-                    size_t copy_bytes = param_length;
-                    if (curr->data_type != SQL_BLOB && curr->data_type != SQL_BINARY &&
-                        curr->data_type != SQL_VARBINARY
-#ifndef PASE
-                        && curr->data_type != SQL_LONGVARBINARY
-#endif
-                        )
-                    {
-                        copy_bytes += sizeof(SQLWCHAR);
-                    }
+                    memset(tmp, 0, alloc_bytes);
                     memcpy(tmp, curr->uvalue, copy_bytes);
                     PyMem_Del(curr->uvalue);
                     curr->uvalue = tmp;
-                    snprintf(messageStr, sizeof(messageStr), "Copied uvalue to new buffer with size adjustment, tmp=%p, param_length=%d, col_wchars=%u", (void *)tmp, param_length, col_wchars);
+                    snprintf(messageStr, sizeof(messageStr), "Copied uvalue to new buffer with size adjustment, tmp=%p, param_length=%d, col_wchars=%u, alloc_bytes=%zu", (void *)tmp, param_length, col_wchars, alloc_bytes);
                     LogMsg(DEBUG, messageStr);
                 }
             }
@@ -10761,13 +11493,66 @@ static int _python_ibm_db_bind_data(stmt_handle *stmt_res, param_node *curr, PyO
             Py_ssize_t n = PyList_Size(bind_data);
             snprintf(messageStr, sizeof(messageStr), "Binding array of values: n=%zd", n);
             LogMsg(DEBUG, messageStr);
+            SQLUINTEGER buf_len;
             //For Null terminator
             if (curr->data_type == SQL_TYPE_TIMESTAMP)
                curr->param_size = curr->param_size + 1;
-            curr->svalue = (char *)ALLOC_N(char, curr->param_size *(n));
+            /* Each slot must hold the longest item plus the terminator that
+             * SQL_NTS binds (OUTPUT and INPUT_OUTPUT) need. */
+            buf_len = curr->param_size;
+            for (i = 0; i < n; i++)
+            {
+                Py_ssize_t item_len = 0;
+                item = PyList_GetItem(bind_data, i);
+                if (TYPE(item) == PYTHON_NIL)
+                {
+                    continue;
+                }
+                if (PyObject_CheckBuffer(item) && (curr->data_type == SQL_BLOB ||
+                                                   curr->data_type == SQL_BINARY ||
+                                                   curr->data_type == SQL_VARBINARY))
+                {
+#if PY_MAJOR_VERSION >= 3
+                    Py_buffer len_buffer;
+                    if (PyObject_GetBuffer(item, &len_buffer, PyBUF_SIMPLE) == 0)
+                    {
+                        item_len = len_buffer.len;
+                        PyBuffer_Release(&len_buffer);
+                    }
+                    else
+                    {
+                        PyErr_Clear();
+                    }
+#else
+                    const void *len_ptr = NULL;
+                    if (PyObject_AsReadBuffer(item, &len_ptr, &item_len) != 0)
+                    {
+                        PyErr_Clear();
+                    }
+#endif
+                }
+                else
+                {
+                    char *item_str = PyBytes_AsString(item);
+                    if (item_str != NULL)
+                    {
+                        item_len = strlen(item_str);
+                    }
+                    else
+                    {
+                        PyErr_Clear();
+                    }
+                }
+                if ((size_t)item_len >= buf_len)
+                {
+                    buf_len = (SQLUINTEGER)item_len + 1;
+                }
+            }
+            curr->svalue = (char *)ALLOC_N(char, buf_len *(n));
+            curr->svalue_stride = (SQLINTEGER)buf_len;
             paramValuePtr = (SQLPOINTER)curr->svalue;
             curr->bind_indicator_array = (SQLINTEGER *)ALLOC_N(SQLINTEGER, n);
-            memset(curr->svalue, 0, curr->param_size * n);
+            memset(curr->svalue, 0, buf_len * n);
 
             for (i = 0; i < n; i++)
             {
@@ -10780,13 +11565,20 @@ static int _python_ibm_db_bind_data(stmt_handle *stmt_res, param_node *curr, PyO
                 }
                 else
                 {
+                    Py_buffer tmp_buffer;
+                    int tmp_buffer_held = 0;
                     if (PyObject_CheckBuffer(item) && (curr->data_type == SQL_BLOB ||
                                                        curr->data_type == SQL_BINARY ||
                                                        curr->data_type == SQL_VARBINARY))
                     {
 #if PY_MAJOR_VERSION >= 3
-                        Py_buffer tmp_buffer;
-                        PyObject_GetBuffer(item, &tmp_buffer, PyBUF_SIMPLE);
+                        if (PyObject_GetBuffer(item, &tmp_buffer, PyBUF_SIMPLE) != 0)
+                        {
+                            LogMsg(ERROR, "PyObject_GetBuffer failed for binary array element");
+                            PyErr_Clear();
+                            return SQL_ERROR;
+                        }
+                        tmp_buffer_held = 1;
                         tmp_svalue = tmp_buffer.buf;
                         curr->ivalue = tmp_buffer.len;
 #else
@@ -10800,6 +11592,12 @@ static int _python_ibm_db_bind_data(stmt_handle *stmt_res, param_node *curr, PyO
                         curr->ivalue = strlen(tmp_svalue);
                     }
                     param_length = curr->ivalue;
+                    /* The item may have grown since the slots were sized */
+                    if ((SQLUINTEGER)param_length >= buf_len)
+                    {
+                        param_length = buf_len - 1;
+                        curr->ivalue = param_length;
+                    }
                     snprintf(messageStr, sizeof(messageStr), "Item %d: tmp_svalue=%p, tmp_svalue_len=%d, param_length=%d", i, (void *)tmp_svalue, curr->ivalue, param_length);
                     LogMsg(DEBUG, messageStr);
                     /*
@@ -10823,10 +11621,14 @@ static int _python_ibm_db_bind_data(stmt_handle *stmt_res, param_node *curr, PyO
                         }
                     }
 
-                    dest_svalue = &curr->svalue[0] + (curr->param_size * i);
+                    dest_svalue = &curr->svalue[0] + (buf_len * i);
                     dest_svalue = memcpy(dest_svalue, tmp_svalue, param_length);
                     snprintf(messageStr, sizeof(messageStr), "Item %d: dest_svalue=%p, valueType=%d", i, (void *)dest_svalue, valueType);
                     LogMsg(DEBUG, messageStr);
+                    if (tmp_buffer_held)
+                    {
+                        PyBuffer_Release(&tmp_buffer);
+                    }
                     switch (curr->data_type)
                     {
                     case SQL_CLOB:
@@ -10936,13 +11738,13 @@ static int _python_ibm_db_bind_data(stmt_handle *stmt_res, param_node *curr, PyO
                             snprintf(messageStr, sizeof(messageStr), "For OUTPUT/INPUT_OUTPUT: curr->bind_indicator_array[%d]=%d", i, curr->bind_indicator_array[i]);
                             LogMsg(DEBUG, messageStr);
                         }
-                        if (dest_svalue[10] == 'T')
+                        if (param_length > 10 && curr->param_size > 10 && dest_svalue[10] == 'T')
                         {
                             dest_svalue[10] = ' ';
                         }
                         paramValuePtr = (SQLPOINTER)(curr->svalue);
                         snprintf(messageStr, sizeof(messageStr), "updated SQL_TYPE_TIMESTAMP case: valueType to %d, paramValuePtr to %p, dest_svalue[10]=%c",
-                                 valueType, (void *)paramValuePtr, dest_svalue[10]);
+                                 valueType, (void *)paramValuePtr, (param_length > 10 && curr->param_size > 10) ? dest_svalue[10] : ' ');
                         LogMsg(DEBUG, messageStr);
                         break;
 
@@ -10966,11 +11768,11 @@ static int _python_ibm_db_bind_data(stmt_handle *stmt_res, param_node *curr, PyO
             Py_BEGIN_ALLOW_THREADS;
             rc = SQLBindParameter(stmt_res->hstmt, curr->param_num,
                                   curr->param_type, valueType, curr->data_type, curr->param_size,
-                                  curr->scale, paramValuePtr, curr->param_size, &curr->bind_indicator_array[0]);
+                                  curr->scale, paramValuePtr, buf_len, &curr->bind_indicator_array[0]);
             Py_END_ALLOW_THREADS;
-            snprintf(messageStr, sizeof(messageStr), "SQLBindParameter called with parameters: stmt_handle=%p, param_num=%d, param_type=%d, valueType=%d, data_type=%d, param_size=%d, scale=%d, paramValuePtr=%p, param_size=%d, bind_indicator_array[0]=%d, and returned rc=%d",
+            snprintf(messageStr, sizeof(messageStr), "SQLBindParameter called with parameters: stmt_handle=%p, param_num=%d, param_type=%d, valueType=%d, data_type=%d, param_size=%d, scale=%d, paramValuePtr=%p, buffer_length=%d, bind_indicator_array[0]=%d, and returned rc=%d",
                      (void *)stmt_res->hstmt, curr->param_num, curr->param_type, valueType, curr->data_type,
-                     curr->param_size, curr->scale, (void *)paramValuePtr, curr->param_size, curr->bind_indicator_array[0], rc);
+                     curr->param_size, curr->scale, (void *)paramValuePtr, buf_len, curr->bind_indicator_array[0], rc);
             LogMsg(DEBUG, messageStr);
 
 #ifndef __MVS__
@@ -10997,7 +11799,10 @@ static int _python_ibm_db_bind_data(stmt_handle *stmt_res, param_node *curr, PyO
         }
         else /* To bind scalar values */
         {
+            Py_buffer tmp_buffer;
+            int tmp_buffer_held = 0;
             char *tmp;
+            SQLUINTEGER alloc_len;
             snprintf(messageStr, sizeof(messageStr), "Binding scalar values: bind_data=%p, curr->data_type=%d", bind_data, curr->data_type);
             LogMsg(DEBUG, messageStr);
             if (PyObject_CheckBuffer(bind_data) && (curr->data_type == SQL_BLOB ||
@@ -11005,8 +11810,19 @@ static int _python_ibm_db_bind_data(stmt_handle *stmt_res, param_node *curr, PyO
                                                     curr->data_type == SQL_VARBINARY))
             {
 #if PY_MAJOR_VERSION >= 3
-                Py_buffer tmp_buffer;
-                PyObject_GetBuffer(bind_data, &tmp_buffer, PyBUF_SIMPLE);
+                if (PyObject_GetBuffer(bind_data, &tmp_buffer, PyBUF_SIMPLE) != 0)
+                {
+                    LogMsg(ERROR, "PyObject_GetBuffer failed for binary parameter");
+                    PyErr_Clear();
+                    return SQL_ERROR;
+                }
+                tmp_buffer_held = 1;
+                if (curr->svalue != NULL)
+                {
+                    PyMem_Del(curr->svalue);
+                    curr->svalue = NULL;
+                }
+                /* Points into the view until the copy below */
                 curr->svalue = tmp_buffer.buf;
                 curr->ivalue = tmp_buffer.len;
 #else
@@ -11048,10 +11864,16 @@ static int _python_ibm_db_bind_data(stmt_handle *stmt_res, param_node *curr, PyO
                 }
             }
 
-            tmp = ALLOC_N(char, curr->ivalue + 1);
-            memset(tmp, 0, curr->ivalue + 1);
+            /* size can be smaller than the value; the copy needs the whole value */
+            alloc_len = ((SQLUINTEGER)param_length > curr->ivalue) ? (SQLUINTEGER)param_length : curr->ivalue;
+            tmp = ALLOC_N(char, alloc_len + 1);
+            memset(tmp, 0, alloc_len + 1);
             curr->svalue = memcpy(tmp, curr->svalue, param_length);
             curr->svalue[param_length] = '\0';
+            if (tmp_buffer_held)
+            {
+                PyBuffer_Release(&tmp_buffer);
+            }
             snprintf(messageStr, sizeof(messageStr), "After allocation: curr->svalue=%p, curr->ivalue=%d", curr->svalue, curr->ivalue);
             LogMsg(DEBUG, messageStr);
             switch (curr->data_type)
@@ -11142,7 +11964,7 @@ static int _python_ibm_db_bind_data(stmt_handle *stmt_res, param_node *curr, PyO
                  */
             case SQL_TYPE_TIMESTAMP:
             case SQL_TYPE_TIMESTAMP_WITH_TIMEZONE:
-                snprintf(messageStr, sizeof(messageStr), "Data type: SQL_TYPE_TIMESTAMP or SQL_TYPE_TIMESTAMP_WITH_TIMEZONE. param_type=%d, param_length=%d, svalue[10]=%c", curr->param_type, param_length, curr->svalue[10]);
+                snprintf(messageStr, sizeof(messageStr), "Data type: SQL_TYPE_TIMESTAMP or SQL_TYPE_TIMESTAMP_WITH_TIMEZONE. param_type=%d, param_length=%d, svalue[10]=%c", curr->param_type, param_length, param_length > 10 ? curr->svalue[10] : ' ');
                 LogMsg(DEBUG, messageStr);
                 valueType = SQL_C_CHAR;
                 curr->bind_indicator = curr->ivalue;
@@ -11159,7 +11981,7 @@ static int _python_ibm_db_bind_data(stmt_handle *stmt_res, param_node *curr, PyO
                     snprintf(messageStr, sizeof(messageStr), "Binding for SQL_TYPE_TIMESTAMP or SQL_TYPE_TIMESTAMP_WITH_TIMEZONE. bind_indicator=%d", curr->bind_indicator);
                     LogMsg(DEBUG, messageStr);
                 }
-                if (curr->svalue[10] == 'T')
+                if (param_length > 10 && curr->svalue[10] == 'T')
                 {
                     curr->svalue[10] = ' ';
                 }
@@ -11218,6 +12040,37 @@ static int _python_ibm_db_bind_data(stmt_handle *stmt_res, param_node *curr, PyO
                 else // SQL_DECFLOAT
                     max_precn = curr->param_size;
 
+                /* Each slot must hold the longest item */
+                for (i = 0; i < n; i++)
+                {
+                    item = PyList_GetItem(bind_data, i);
+                    if (TYPE(item) != PYTHON_NIL)
+                    {
+                        PyObject *str_item = PyObject_Str(item);
+#if PY_MAJOR_VERSION >= 3
+                        if (str_item != NULL)
+                        {
+                            PyObject *ascii_item = PyUnicode_AsASCIIString(str_item);
+                            Py_DECREF(str_item);
+                            str_item = ascii_item;
+                        }
+#endif
+                        if (str_item != NULL)
+                        {
+                            size_t item_len = strlen(PyBytes_AsString(str_item));
+                            if (item_len > (size_t)max_precn)
+                            {
+                                max_precn = (int)item_len;
+                            }
+                            Py_DECREF(str_item);
+                        }
+                        else
+                        {
+                            PyErr_Clear();
+                        }
+                    }
+                }
+
                 snprintf(messageStr, sizeof(messageStr), "PYTHON_LIST detected with size: %zd, max_precision=%d", n, max_precn);
                 LogMsg(DEBUG, messageStr);
                 if (curr->svalue != NULL)
@@ -11227,6 +12080,7 @@ static int _python_ibm_db_bind_data(stmt_handle *stmt_res, param_node *curr, PyO
                 }
 
                 curr->svalue = (char *)ALLOC_N(char, max_precn *n);
+                curr->svalue_stride = max_precn;
                 paramValuePtr = (SQLPOINTER)curr->svalue;
                 curr->bind_indicator_array = (SQLINTEGER *)ALLOC_N(SQLINTEGER, n);
                 memset(curr->svalue, 0, max_precn * n);
@@ -11256,6 +12110,11 @@ static int _python_ibm_db_bind_data(stmt_handle *stmt_res, param_node *curr, PyO
 #endif
                         svalue = PyBytes_AsString(tempobj);
                         curr->ivalue = strlen(svalue);
+                        /* The item may have grown since the slots were sized */
+                        if (curr->ivalue > (SQLUINTEGER)max_precn)
+                        {
+                            curr->ivalue = max_precn;
+                        }
                         memcpy(curr->svalue + (i * max_precn), svalue, curr->ivalue);
                         valueType = SQL_C_CHAR;
                         paramValuePtr = (SQLPOINTER)(curr->svalue);
@@ -11409,6 +12268,11 @@ static int _python_ibm_db_bind_data(stmt_handle *stmt_res, param_node *curr, PyO
         }
         else
         {
+            if (curr->date_value != NULL)
+            {
+                PyMem_Del(curr->date_value);
+                curr->date_value = NULL;
+            }
             curr->date_value = ALLOC(DATE_STRUCT);
             curr->date_value->year = PyDateTime_GET_YEAR(bind_data);
             curr->date_value->month = PyDateTime_GET_MONTH(bind_data);
@@ -11485,6 +12349,11 @@ static int _python_ibm_db_bind_data(stmt_handle *stmt_res, param_node *curr, PyO
         }
         else
         {
+            if (curr->time_value != NULL)
+            {
+                PyMem_Del(curr->time_value);
+                curr->time_value = NULL;
+            }
             curr->time_value = ALLOC(TIME_STRUCT);
             curr->time_value->hour = PyDateTime_TIME_GET_HOUR(bind_data);
             curr->time_value->minute = PyDateTime_TIME_GET_MINUTE(bind_data);
@@ -11569,6 +12438,11 @@ static int _python_ibm_db_bind_data(stmt_handle *stmt_res, param_node *curr, PyO
         }
         else
         {
+            if (curr->ts_value != NULL)
+            {
+                PyMem_Del(curr->ts_value);
+                curr->ts_value = NULL;
+            }
             curr->ts_value = ALLOC(TIMESTAMP_STRUCT);
             curr->ts_value->year = PyDateTime_GET_YEAR(bind_data);
             curr->ts_value->month = PyDateTime_GET_MONTH(bind_data);
@@ -11971,12 +12845,16 @@ static int _python_ibm_db_execute_helper2(stmt_handle *stmt_res, PyObject *data,
             rc = _python_ibm_db_bind_data(stmt_res, curr, bind_data);
             snprintf(messageStr, sizeof(messageStr), "Called _python_ibm_db_bind_data with stmt_res: %p, curr: %p, bind_data: %p and returned rc: %d", stmt_res, curr, bind_data, rc);
             LogMsg(DEBUG, messageStr);
-            if (rc == SQL_ERROR)
+            if (rc == SQL_ERROR || rc == BIND_CONVERSION_ERROR)
             {
                 sprintf(error, "Binding Error 1: %s",
                         IBM_DB_G(__python_stmt_err_msg));
                 LogMsg(ERROR, error);
-                PyErr_SetString(PyExc_Exception, error);
+                /* A str that could not be converted keeps its UnicodeEncodeError */
+                if (rc != BIND_CONVERSION_ERROR)
+                {
+                    PyErr_SetString(PyExc_Exception, error);
+                }
                 return rc;
             }
             curr = curr->next;
@@ -12030,12 +12908,16 @@ static int _python_ibm_db_execute_helper2(stmt_handle *stmt_res, PyObject *data,
                 rc = _python_ibm_db_bind_data(stmt_res, curr, data);
                 snprintf(messageStr, sizeof(messageStr), "Called _python_ibm_db_bind_data with stmt_res: %p, curr: %p, data: %p and returned rc: %d", stmt_res, curr, data, rc);
                 LogMsg(DEBUG, messageStr);
-                if (rc == SQL_ERROR)
+                if (rc == SQL_ERROR || rc == BIND_CONVERSION_ERROR)
                 {
                     sprintf(error, "Binding Error 2: %s",
                             IBM_DB_G(__python_stmt_err_msg));
                     LogMsg(ERROR, error);
-                    PyErr_SetString(PyExc_Exception, error);
+                    /* A str that could not be converted keeps its UnicodeEncodeError */
+                    if (rc != BIND_CONVERSION_ERROR)
+                    {
+                        PyErr_SetString(PyExc_Exception, error);
+                    }
                     return rc;
                 }
             }
@@ -12052,12 +12934,16 @@ static int _python_ibm_db_execute_helper2(stmt_handle *stmt_res, PyObject *data,
                     rc = _python_ibm_db_bind_data(stmt_res, curr, data);
                     snprintf(messageStr, sizeof(messageStr), "Called _python_ibm_db_bind_data with stmt_res: %p, curr: %p, data: %p and returned rc: %d", stmt_res, curr, data, rc);
                     LogMsg(DEBUG, messageStr);
-                    if (rc == SQL_ERROR)
+                    if (rc == SQL_ERROR || rc == BIND_CONVERSION_ERROR)
                     {
                         sprintf(error, "Binding Error 2: %s",
                                 IBM_DB_G(__python_stmt_err_msg));
                         LogMsg(ERROR, error);
-                        PyErr_SetString(PyExc_Exception, error);
+                        /* A str that could not be converted keeps its UnicodeEncodeError */
+                        if (rc != BIND_CONVERSION_ERROR)
+                        {
+                            PyErr_SetString(PyExc_Exception, error);
+                        }
                         return rc;
                     }
                     stmt_res->current_node = curr->next;
@@ -12127,12 +13013,12 @@ static PyObject *_python_ibm_db_execute_helper1(stmt_handle *stmt_res, PyObject 
             LogMsg(DEBUG, messageStr);
             if (numOpts > num)
             {
-                /* More are passed in -- Warning - Use the max number present */
+                /* More are passed in -- Error */
                 sprintf(error, "%d params bound not matching %d required",
                         numOpts, num);
                 LogMsg(WARNING, error);
                 PyErr_SetString(PyExc_Exception, error);
-                numOpts = stmt_res->num_params;
+                return NULL;
             }
             else if (numOpts < num)
             {
@@ -12162,11 +13048,15 @@ static PyObject *_python_ibm_db_execute_helper1(stmt_handle *stmt_res, PyObject 
                 snprintf(messageStr, sizeof(messageStr), "_python_ibm_db_execute_helper2 called with stmt_res: %p, data: %p, bind_params: %d, returned rc: %d",
                          (void *)stmt_res, (void *)data, bind_params, rc);
                 LogMsg(DEBUG, messageStr);
-                if (rc == SQL_ERROR)
+                if (rc == SQL_ERROR || rc == BIND_CONVERSION_ERROR)
                 {
                     sprintf(error, "Binding Error: %s", IBM_DB_G(__python_stmt_err_msg));
                     LogMsg(ERROR, error);
-                    PyErr_SetString(PyExc_Exception, error);
+                    /* A str that could not be converted keeps its UnicodeEncodeError */
+                    if (rc != BIND_CONVERSION_ERROR)
+                    {
+                        PyErr_SetString(PyExc_Exception, error);
+                    }
                     return NULL;
                 }
             }
@@ -12181,6 +13071,11 @@ static PyObject *_python_ibm_db_execute_helper1(stmt_handle *stmt_res, PyObject 
                         stmt_res->num_params, num);
                 LogMsg(ERROR, error);
                 PyErr_SetString(PyExc_Exception, error);
+                /* Nothing bound at all is reported as "Parameters not bound" below */
+                if (stmt_res->head_cache_list != NULL)
+                {
+                    return NULL;
+                }
             }
             else if (num < stmt_res->num_params)
             {
@@ -12208,11 +13103,15 @@ static PyObject *_python_ibm_db_execute_helper1(stmt_handle *stmt_res, PyObject 
                 snprintf(messageStr, sizeof(messageStr), "_python_ibm_db_execute_helper2 called with stmt_res: %p, data: NULL, bind_params: 0, and returned rc: %d",
                          (void *)stmt_res, rc);
                 LogMsg(DEBUG, messageStr);
-                if (rc == SQL_ERROR)
+                if (rc == SQL_ERROR || rc == BIND_CONVERSION_ERROR)
                 {
                     sprintf(error, "Binding Error 3: %s", IBM_DB_G(__python_stmt_err_msg));
                     LogMsg(ERROR, error);
-                    PyErr_SetString(PyExc_Exception, error);
+                    /* A str that could not be converted keeps its UnicodeEncodeError */
+                    if (rc != BIND_CONVERSION_ERROR)
+                    {
+                        PyErr_SetString(PyExc_Exception, error);
+                    }
                     return NULL;
                 }
             }
@@ -13151,14 +14050,15 @@ static PyObject *ibm_db_next_result(PyObject *self, PyObject *args)
         Py_BEGIN_ALLOW_THREADS;
 #ifdef __MVS__
         rc = SQLMoreResults((SQLHSTMT)stmt_res->hstmt);
+        Py_END_ALLOW_THREADS;
         snprintf(messageStr, sizeof(messageStr), "Called SQLMoreResults with Parameter hstmt=%p and returned rc=%d", (void *)stmt_res->hstmt, rc);
         LogMsg(DEBUG, messageStr);
 #else
         rc = SQLNextResult((SQLHSTMT)stmt_res->hstmt, (SQLHSTMT)new_hstmt);
+        Py_END_ALLOW_THREADS;
         snprintf(messageStr, sizeof(messageStr), "Called SQLNextResult with Parameter hstmt=%p, new_hstmt=%p and returned rc=%d", (void *)stmt_res->hstmt, (void *)new_hstmt, rc);
         LogMsg(DEBUG, messageStr);
 #endif
-        Py_END_ALLOW_THREADS;
 
         if (rc != SQL_SUCCESS)
         {
@@ -13459,17 +14359,17 @@ static PyObject *ibm_db_get_num_result(PyObject *self, PyObject *args)
             LogMsg(DEBUG, messageStr);
         }
 
-        Py_BEGIN_ALLOW_THREADS;
 #ifdef __MVS__
         /* z/OS DB2 ODBC only seems to have SQLGetDiagRec */
         LogMsg(DEBUG, "This system not have SQLGetDiagRec. rc set to SQL_SUCCESS");
         rc = SQL_SUCCESS;
 #else
+        Py_BEGIN_ALLOW_THREADS;
         rc = SQLGetDiagField(SQL_HANDLE_STMT, stmt_res->hstmt, 0,
                              SQL_DIAG_CURSOR_ROW_COUNT, &count, SQL_IS_INTEGER,
                              &strLenPtr);
-#endif
         Py_END_ALLOW_THREADS;
+#endif
         snprintf(messageStr, sizeof(messageStr),
                  "Called SQLGetDiagField with parameters: HandleType=SQL_HANDLE_STMT, StatementHandle=%p, RecordNumber=0, DiagField=SQL_DIAG_CURSOR_ROW_COUNT, RowCountPointer=%p, DataType=SQL_IS_INTEGER, StringLengthPointer=%p and returned rc=%d, count=%d",
                  stmt_res->hstmt, &count, &strLenPtr, rc, count);
@@ -14821,6 +15721,96 @@ static RETCODE _python_ibm_db_get_data(stmt_handle *stmt_res, int col_num, short
     return rc;
 }
 
+/*    static RETCODE _python_ibm_db_get_data_rest(stmt_handle *stmt_res, int col_num, short ctype, void **buff, int buff_size, SQLINTEGER *out_length) */
+/*
+ * Reads the rest of a column after a first SQLGetData call into *buff
+ * (buff_size bytes) returned SQL_SUCCESS_WITH_INFO with indicator *out_length.
+ * The indicator is either the full length or SQL_NO_TOTAL; for SQL_NO_TOTAL
+ * the buffer keeps growing until SQLGetData stops reporting truncation.
+ * Returns the last SQLGetData return code. Unless it is SQL_ERROR,
+ * *out_length then holds the number of data bytes in *buff, without any
+ * null terminator. If the buffer cannot be grown, *buff is freed and set to
+ * NULL, MemoryError is set, and SQL_ERROR is returned.
+ */
+static RETCODE _python_ibm_db_get_data_rest(stmt_handle *stmt_res, int col_num, short ctype, void **buff, int buff_size, SQLINTEGER *out_length)
+{
+    int len_terChar = 0;
+    int capacity = buff_size;   /* size of *buff */
+    int offset = 0;             /* where the last SQLGetData call wrote */
+    int received = 0;           /* data bytes in *buff */
+    int chunk, new_capacity;
+    SQLINTEGER indicator = *out_length;
+    RETCODE rc = SQL_SUCCESS_WITH_INFO;
+    void *new_buff = NULL;
+
+    LogMsg(INFO, "entry _python_ibm_db_get_data_rest()");
+    if (ctype == SQL_C_CHAR)
+    {
+        len_terChar = sizeof(char);
+    }
+    else if (ctype == SQL_C_WCHAR)
+    {
+        len_terChar = sizeof(SQLWCHAR);
+    }
+    while (rc == SQL_SUCCESS_WITH_INFO)
+    {
+        /* Data bytes the last call could store, leaving room for the terminator */
+        chunk = capacity - offset - len_terChar;
+        if (len_terChar > 1)
+        {
+            chunk -= chunk % len_terChar;
+        }
+        if (indicator != SQL_NO_TOTAL && indicator <= chunk)
+        {
+            /* Not truncated: the warning was about something else */
+            received = offset + (indicator > 0 ? indicator : 0);
+            break;
+        }
+        received = offset + chunk;
+        if (indicator == SQL_NO_TOTAL)
+        {
+            new_capacity = capacity <= INT_MAX / 2 ? capacity * 2 : INT_MAX;
+        }
+        else
+        {
+            new_capacity = indicator <= INT_MAX - len_terChar - offset ?
+                           offset + indicator + len_terChar : INT_MAX;
+        }
+        snprintf(messageStr, sizeof(messageStr),
+                 "Growing buffer: indicator=%d, received=%d, capacity=%d, new_capacity=%d",
+                 (int)indicator, received, capacity, new_capacity);
+        LogMsg(DEBUG, messageStr);
+        new_buff = NULL;
+        if (new_capacity > capacity)
+        {
+            new_buff = PyMem_Realloc(*buff, new_capacity);
+        }
+        if (new_buff == NULL)
+        {
+            LogMsg(ERROR, "Failed to grow buffer for column data");
+            PyMem_Del(*buff);
+            *buff = NULL;
+            PyErr_NoMemory();
+            return SQL_ERROR;
+        }
+        *buff = new_buff;
+        capacity = new_capacity;
+        offset = received;
+        rc = _python_ibm_db_get_data(stmt_res, col_num, ctype, (char *)*buff + offset,
+                                     capacity - offset, &indicator);
+        if (rc == SQL_SUCCESS)
+        {
+            chunk = capacity - offset - len_terChar;
+            received = offset + (indicator < 0 ? 0 : (indicator < chunk ? indicator : chunk));
+        }
+    }
+    *out_length = received;
+    snprintf(messageStr, sizeof(messageStr), "rc=%d, received=%d", rc, received);
+    LogMsg(DEBUG, messageStr);
+    LogMsg(INFO, "exit _python_ibm_db_get_data_rest()");
+    return rc;
+}
+
 /*!# ibm_db.result
  *
  * ===Description
@@ -14933,7 +15923,7 @@ static PyObject *ibm_db_result(PyObject *self, PyObject *args)
             {
                 sprintf(error, "Column information cannot be retrieved: %s",
                         IBM_DB_G(__python_stmt_err_msg));
-                strcpy(IBM_DB_G(__python_stmt_err_msg), error);
+                snprintf(IBM_DB_G(__python_stmt_err_msg), sizeof(IBM_DB_G(__python_stmt_err_msg)), "%s", error);
                 LogMsg(ERROR, error);
                 PyErr_Clear();
                 Py_RETURN_FALSE;
@@ -15017,6 +16007,9 @@ static PyObject *ibm_db_result(PyObject *self, PyObject *args)
             // as it treats 00 in 2 bytes for each char as NULL
             else
             {
+                /* Truncated: decode only the buffer, less the terminator */
+                if (out_length > (SQLINTEGER)(in_length * sizeof(wchar_t) - sizeof(SQLWCHAR)))
+                    out_length = in_length * sizeof(wchar_t) - sizeof(SQLWCHAR);
                 return_value = getSQLWCharAsPyUnicodeObject(out_ptr, out_length);
                 if (return_value != NULL)
                 {
@@ -15294,26 +16287,13 @@ static PyObject *ibm_db_result(PyObject *self, PyObject *args)
             if (rc == SQL_SUCCESS_WITH_INFO)
             {
                 LogMsg(DEBUG, "BLOB larger than INIT_BUFSIZ, reallocating buffer");
-                void *tmp_out_ptr = NULL;
-                SQLINTEGER total_length = INIT_BUFSIZ + out_length;
-                tmp_out_ptr = ALLOC_N(char, total_length);
-                if (tmp_out_ptr == NULL)
+                rc = _python_ibm_db_get_data_rest(stmt_res, col_num + 1, targetCType, &out_ptr,
+                                                  INIT_BUFSIZ, &out_length);
+                if (out_ptr == NULL)
                 {
                     LogMsg(ERROR, "Failed to reallocate memory for large BLOB");
-                    PyMem_Del(out_ptr);
-                    PyErr_SetString(PyExc_Exception,
-                                    "Failed to Reallocate Memory for Large BLOB");
                     return NULL;
                 }
-                memcpy(tmp_out_ptr, out_ptr, INIT_BUFSIZ);
-                PyMem_Del(out_ptr);
-                out_ptr = tmp_out_ptr;
-                rc = _python_ibm_db_get_data(stmt_res,
-                                                col_num + 1,
-                                                targetCType,
-                                                (char *)out_ptr + INIT_BUFSIZ,
-                                                total_length,
-            &out_length);
                 snprintf(messageStr, sizeof(messageStr),
                             "SQL_Get_Data (BLOB continuation) rc: %d, out_length: %d",
                             rc, out_length);
@@ -15327,12 +16307,12 @@ static PyObject *ibm_db_result(PyObject *self, PyObject *args)
                 if (stmt_res->s_bin_mode == CONVERT)
                 {
                     retVal = PyUnicode_FromStringAndSize((char *)out_ptr,
-                                                            total_length);
+                                                            out_length);
                 }
                 else
                 {
                     retVal = PyBytes_FromStringAndSize((char *)out_ptr,
-                                                        total_length);
+                                                        out_length);
                 }
                 if (retVal == NULL)
                 {
@@ -15405,15 +16385,12 @@ static PyObject *ibm_db_result(PyObject *self, PyObject *args)
             LogMsg(DEBUG, messageStr);
             if (rc == SQL_SUCCESS_WITH_INFO)
             {
-                void *tmp_out_ptr = NULL;
-
-                tmp_out_ptr = ALLOC_N(char, out_length + INIT_BUFSIZ + len_terChar);
-                memcpy(tmp_out_ptr, out_ptr, INIT_BUFSIZ);
-                PyMem_Del(out_ptr);
-                out_ptr = tmp_out_ptr;
-
-                rc = _python_ibm_db_get_data(stmt_res, col_num + 1, targetCType, (char *)out_ptr + INIT_BUFSIZ,
-                                             out_length + len_terChar, &out_length);
+                rc = _python_ibm_db_get_data_rest(stmt_res, col_num + 1, targetCType, &out_ptr,
+                                                  INIT_BUFSIZ + len_terChar, &out_length);
+                if (out_ptr == NULL)
+                {
+                    return NULL;
+                }
                 snprintf(messageStr, sizeof(messageStr), "SQL_Get_Data continued with rc: %d, out_length: %d", rc, out_length);
                 LogMsg(DEBUG, messageStr);
 
@@ -15426,11 +16403,11 @@ static PyObject *ibm_db_result(PyObject *self, PyObject *args)
                 }
                 if (len_terChar == sizeof(SQLWCHAR))
                 {
-                    retVal = getSQLWCharAsPyUnicodeObject(out_ptr, INIT_BUFSIZ + out_length);
+                    retVal = getSQLWCharAsPyUnicodeObject(out_ptr, out_length);
                 }
                 else
                 {
-                    retVal = PyBytes_FromStringAndSize((char *)out_ptr, INIT_BUFSIZ + out_length);
+                    retVal = PyBytes_FromStringAndSize((char *)out_ptr, out_length);
                 }
             }
             else if (rc == SQL_ERROR)
@@ -15586,6 +16563,7 @@ static PyObject *_python_ibm_db_bind_fetch_helper(PyObject *args, int op)
             Py_BEGIN_ALLOW_THREADS;
             rc = SQLFetchScroll((SQLHSTMT)stmt_res->hstmt, SQL_FETCH_FIRST,
                                 row_number);
+            Py_END_ALLOW_THREADS;
             snprintf(messageStr, sizeof(messageStr), "SQLFetchScroll returned with rc: %d", rc);
             LogMsg(DEBUG, messageStr);
             if (rc == SQL_SUCCESS_WITH_INFO)
@@ -15594,7 +16572,6 @@ static PyObject *_python_ibm_db_bind_fetch_helper(PyObject *args, int op)
                                                 rc, 1,
                                                 NULL, -1, 1);
             }
-            Py_END_ALLOW_THREADS;
 
             if (row_number > 1 && (rc == SQL_SUCCESS || rc == SQL_SUCCESS_WITH_INFO))
             {
@@ -15605,6 +16582,7 @@ static PyObject *_python_ibm_db_bind_fetch_helper(PyObject *args, int op)
                 Py_BEGIN_ALLOW_THREADS;
                 rc = SQLFetchScroll((SQLHSTMT)stmt_res->hstmt, SQL_FETCH_RELATIVE,
                                     row_number - 1);
+                Py_END_ALLOW_THREADS;
                 snprintf(messageStr, sizeof(messageStr), "SQLFetchScroll returned with rc: %d", rc);
                 LogMsg(DEBUG, messageStr);
                 if (rc == SQL_SUCCESS_WITH_INFO)
@@ -15613,7 +16591,6 @@ static PyObject *_python_ibm_db_bind_fetch_helper(PyObject *args, int op)
                                                     rc, 1,
                                                     NULL, -1, 1);
                 }
-                Py_END_ALLOW_THREADS;
             }
         }
         else
@@ -15625,6 +16602,7 @@ static PyObject *_python_ibm_db_bind_fetch_helper(PyObject *args, int op)
             Py_BEGIN_ALLOW_THREADS;
             rc = SQLFetchScroll((SQLHSTMT)stmt_res->hstmt, SQL_FETCH_ABSOLUTE,
                                 row_number);
+            Py_END_ALLOW_THREADS;
             snprintf(messageStr, sizeof(messageStr), "SQLFetchScroll returned with rc: %d", rc);
             LogMsg(DEBUG, messageStr);
             if (rc == SQL_SUCCESS_WITH_INFO)
@@ -15633,7 +16611,6 @@ static PyObject *_python_ibm_db_bind_fetch_helper(PyObject *args, int op)
                                                 rc, 1,
                                                 NULL, -1, 1);
             }
-            Py_END_ALLOW_THREADS;
         }
 #else  /* PASE */
         LogMsg(DEBUG, "Calling SQLFetchScroll with SQL_FETCH_FIRST");
@@ -15643,6 +16620,7 @@ static PyObject *_python_ibm_db_bind_fetch_helper(PyObject *args, int op)
         Py_BEGIN_ALLOW_THREADS;
         rc = SQLFetchScroll((SQLHSTMT)stmt_res->hstmt, SQL_FETCH_FIRST,
                             row_number);
+        Py_END_ALLOW_THREADS;
         snprintf(messageStr, sizeof(messageStr), "SQLFetchScroll returned with rc: %d", rc);
         LogMsg(DEBUG, messageStr);
         if (rc == SQL_SUCCESS_WITH_INFO)
@@ -15651,7 +16629,6 @@ static PyObject *_python_ibm_db_bind_fetch_helper(PyObject *args, int op)
                                             rc, 1,
                                             NULL, -1, 1);
         }
-        Py_END_ALLOW_THREADS;
 
         if (row_number > 1 && (rc == SQL_SUCCESS || rc == SQL_SUCCESS_WITH_INFO))
         {
@@ -15663,6 +16640,7 @@ static PyObject *_python_ibm_db_bind_fetch_helper(PyObject *args, int op)
 
             rc = SQLFetchScroll((SQLHSTMT)stmt_res->hstmt, SQL_FETCH_RELATIVE,
                                 row_number - 1);
+            Py_END_ALLOW_THREADS;
             snprintf(messageStr, sizeof(messageStr), "SQLFetchScroll returned with rc: %d", rc);
             LogMsg(DEBUG, messageStr);
             if (rc == SQL_SUCCESS_WITH_INFO)
@@ -15671,7 +16649,6 @@ static PyObject *_python_ibm_db_bind_fetch_helper(PyObject *args, int op)
                                                 rc, 1,
                                                 NULL, -1, 1);
             }
-            Py_END_ALLOW_THREADS;
         }
 #endif /* PASE */
     }
@@ -15691,14 +16668,13 @@ static PyObject *_python_ibm_db_bind_fetch_helper(PyObject *args, int op)
         Py_BEGIN_ALLOW_THREADS;
 
         rc = SQLFetch((SQLHSTMT)stmt_res->hstmt);
+        Py_END_ALLOW_THREADS;
         snprintf(messageStr, sizeof(messageStr), "SQLFetch returned with rc: %d", rc);
         if (rc == SQL_SUCCESS_WITH_INFO)
         {
             _python_ibm_db_check_sql_errors(stmt_res->hstmt, SQL_HANDLE_STMT,
                                             rc, 1, NULL, -1, 1);
         }
-
-        Py_END_ALLOW_THREADS;
     }
 
     if (rc == SQL_NO_DATA_FOUND)
@@ -15788,6 +16764,9 @@ static PyObject *_python_ibm_db_bind_fetch_helper(PyObject *args, int op)
                 if (stmt_res->s_use_wchar == WCHAR_NO)
                 {
                     tmp_length = stmt_res->column_info[column_number].size;
+                    /* Truncated: the buffer holds tmp_length bytes plus the terminator */
+                    if (out_length > tmp_length)
+                        out_length = tmp_length;
                     value = PyBytes_FromStringAndSize((char *)row_data->str_val, out_length);
                     snprintf(messageStr, sizeof(messageStr), "Column data converted to bytes, with value: %p", (void *)value);
                     LogMsg(DEBUG, messageStr);
@@ -15799,6 +16778,9 @@ static PyObject *_python_ibm_db_bind_fetch_helper(PyObject *args, int op)
             case SQL_VARGRAPHIC:
             case SQL_LONGVARGRAPHIC:
                 tmp_length = stmt_res->column_info[column_number].size;
+                /* Truncated: the buffer holds tmp_length SQLWCHARs plus the terminator */
+                if (out_length > (SQLINTEGER)(tmp_length * sizeof(SQLWCHAR)))
+                    out_length = tmp_length * sizeof(SQLWCHAR);
                 value = getSQLWCharAsPyUnicodeObject(row_data->w_val, out_length);
                 snprintf(messageStr, sizeof(messageStr), "Column data converted to unicode, with value: %p", (void *)value);
                 LogMsg(DEBUG, messageStr);
@@ -15824,7 +16806,7 @@ static PyObject *_python_ibm_db_bind_fetch_helper(PyObject *args, int op)
                 /*  _python_ibm_db_get_data null terminates all output. */
                 LogMsg(DEBUG, "Fetching data for column");
                 rc = _python_ibm_db_get_data(stmt_res, column_number + 1, SQL_C_WCHAR, wout_ptr,
-                                             (tmp_length * sizeof(SQLWCHAR) + 1), &out_length);
+                                             ((tmp_length + 1) * sizeof(SQLWCHAR)), &out_length);
                 snprintf(messageStr, sizeof(messageStr), "Fetch result for column %d: rc=%d, out_length=%d", column_number, rc, out_length);
                 LogMsg(DEBUG, messageStr);
                 if (rc == SQL_ERROR)
@@ -15838,6 +16820,9 @@ static PyObject *_python_ibm_db_bind_fetch_helper(PyObject *args, int op)
                 }
                 else
                 {
+                    /* Truncated: the buffer holds tmp_length SQLWCHARs plus the terminator */
+                    if (out_length > (SQLINTEGER)(tmp_length * sizeof(SQLWCHAR)))
+                        out_length = tmp_length * sizeof(SQLWCHAR);
                     value = getSQLWCharAsPyUnicodeObject(wout_ptr, out_length);
                     LogMsg(DEBUG, "Column data converted to unicode after fetch");
                 }
@@ -15851,6 +16836,14 @@ static PyObject *_python_ibm_db_bind_fetch_helper(PyObject *args, int op)
             case SQL_DECIMAL:
             case SQL_NUMERIC:
             case SQL_DECFLOAT:
+                /* Truncated: decode only the buffer bound for this column, less the terminator */
+                if (column_type == SQL_DECFLOAT)
+                    tmp_length = MAX_DECFLOAT_LENGTH - 1;
+                else
+                    tmp_length = stmt_res->column_info[column_number].size +
+                                 stmt_res->column_info[column_number].scale + 2;
+                if (out_length > tmp_length)
+                    out_length = tmp_length;
                 value = StringOBJ_FromASCIIAndSize((char *)row_data->str_val, out_length);
                 LogMsg(DEBUG, "Column data converted to decimal");
                 break;
@@ -15950,6 +16943,15 @@ static PyObject *_python_ibm_db_bind_fetch_helper(PyObject *args, int op)
                 }
                 else
                 {
+                    /* Truncated: CONVERT binds 2 * size characters plus the
+                     * terminator, otherwise size + 1 bytes of raw data */
+                    tmp_length = stmt_res->column_info[column_number].size;
+                    if (stmt_res->s_bin_mode == CONVERT)
+                        tmp_length = 2 * tmp_length;
+                    else
+                        tmp_length = tmp_length + 1;
+                    if (out_length > tmp_length)
+                        out_length = tmp_length;
                     value = PyBytes_FromStringAndSize((char *)row_data->str_val, out_length);
                 }
                 snprintf(messageStr, sizeof(messageStr), "SQL_BINARY/SQL_VARBINARY: value size=%d", out_length);
@@ -16012,17 +17014,15 @@ static PyObject *_python_ibm_db_bind_fetch_helper(PyObject *args, int op)
                 LogMsg(DEBUG, messageStr);
                 if (rc == SQL_SUCCESS_WITH_INFO)
                 {
-                    void *tmp_out_ptr = NULL;
-
                     snprintf(messageStr, sizeof(messageStr), "SQL_SUCCESS_WITH_INFO received. Preparing to allocate more memory. Initial out_length = %d", out_length);
                     LogMsg(DEBUG, messageStr);
-                    tmp_out_ptr = (void *)ALLOC_N(char, out_length + INIT_BUFSIZ + len_terChar);
-                    memcpy(tmp_out_ptr, out_ptr, INIT_BUFSIZ);
-                    PyMem_Del(out_ptr);
-                    out_ptr = tmp_out_ptr;
-
-                    rc = _python_ibm_db_get_data(stmt_res, column_number + 1, targetCType, (char *)out_ptr + INIT_BUFSIZ,
-                                                 out_length + len_terChar, &out_length);
+                    rc = _python_ibm_db_get_data_rest(stmt_res, column_number + 1, targetCType, &out_ptr,
+                                                      INIT_BUFSIZ + len_terChar, &out_length);
+                    if (out_ptr == NULL)
+                    {
+                        Py_XDECREF(return_value);
+                        return NULL;
+                    }
                     snprintf(messageStr, sizeof(messageStr), "Second fetch attempt: rc = %d, out_length = %d", rc, out_length);
                     LogMsg(DEBUG, messageStr);
                     if (rc == SQL_ERROR)
@@ -16043,13 +17043,13 @@ static PyObject *_python_ibm_db_bind_fetch_helper(PyObject *args, int op)
                     {
                         snprintf(messageStr, sizeof(messageStr), "Processing SQLWCHAR data: len_terChar = %d", len_terChar);
                         LogMsg(DEBUG, messageStr);
-                        value = getSQLWCharAsPyUnicodeObject(out_ptr, INIT_BUFSIZ + out_length);
+                        value = getSQLWCharAsPyUnicodeObject(out_ptr, out_length);
                     }
                     else
                     {
                         snprintf(messageStr, sizeof(messageStr), "Processing binary data: len_terChar = %d", len_terChar);
                         LogMsg(DEBUG, messageStr);
-                        value = PyBytes_FromStringAndSize((char *)out_ptr, INIT_BUFSIZ + out_length);
+                        value = PyBytes_FromStringAndSize((char *)out_ptr, out_length);
                     }
                 }
                 else if (rc == SQL_ERROR)
@@ -16120,6 +17120,14 @@ static PyObject *_python_ibm_db_bind_fetch_helper(PyObject *args, int op)
                 Py_XDECREF(value);
                 snprintf(messageStr, sizeof(messageStr), "Error: Value is NULL for FETCH_ASSOC operation. Column: %s", stmt_res->column_info[column_number].name);
                 LogMsg(ERROR, messageStr);
+                return NULL;
+            }
+            if (key == NULL)
+            {
+                snprintf(messageStr, sizeof(messageStr), "Error: Failed to decode the name of column %d", column_number);
+                LogMsg(ERROR, messageStr);
+                Py_DECREF(value);
+                Py_DECREF(return_value);
                 return NULL;
             }
             snprintf(messageStr, sizeof(messageStr), "Fetching column %d as key-value pair", column_number);
@@ -16274,9 +17282,9 @@ static PyObject *ibm_db_fetch_row(PyObject *self, PyObject *args)
         Py_BEGIN_ALLOW_THREADS;
         rc = SQLFetchScroll((SQLHSTMT)stmt_res->hstmt, SQL_FETCH_ABSOLUTE,
                             row_number);
+        Py_END_ALLOW_THREADS;
         snprintf(messageStr, sizeof(messageStr), "SQLFetchScroll returned with rc: %d", rc);
         LogMsg(DEBUG, messageStr);
-        Py_END_ALLOW_THREADS;
         if (rc == SQL_SUCCESS_WITH_INFO)
         {
             _python_ibm_db_check_sql_errors((SQLHSTMT)stmt_res->hstmt,
@@ -16291,6 +17299,7 @@ static PyObject *ibm_db_fetch_row(PyObject *self, PyObject *args)
         Py_BEGIN_ALLOW_THREADS;
         rc = SQLFetchScroll((SQLHSTMT)stmt_res->hstmt, SQL_FETCH_FIRST,
                             row_number);
+        Py_END_ALLOW_THREADS;
         snprintf(messageStr, sizeof(messageStr), "SQLFetchScroll returned with rc: %d", rc);
         LogMsg(DEBUG, messageStr);
         if (rc == SQL_SUCCESS_WITH_INFO)
@@ -16299,7 +17308,6 @@ static PyObject *ibm_db_fetch_row(PyObject *self, PyObject *args)
                                             SQL_HANDLE_STMT, rc, 1, NULL,
                                             -1, 1);
         }
-        Py_END_ALLOW_THREADS;
 
         if (row_number > 1 && (rc == SQL_SUCCESS || rc == SQL_SUCCESS_WITH_INFO))
         {
@@ -16310,6 +17318,7 @@ static PyObject *ibm_db_fetch_row(PyObject *self, PyObject *args)
             Py_BEGIN_ALLOW_THREADS;
             rc = SQLFetchScroll((SQLHSTMT)stmt_res->hstmt, SQL_FETCH_RELATIVE,
                                 row_number - 1);
+            Py_END_ALLOW_THREADS;
             snprintf(messageStr, sizeof(messageStr), "SQLFetchScroll returned with rc: %d", rc);
             LogMsg(DEBUG, messageStr);
             if (rc == SQL_SUCCESS_WITH_INFO)
@@ -16318,7 +17327,6 @@ static PyObject *ibm_db_fetch_row(PyObject *self, PyObject *args)
                                                 SQL_HANDLE_STMT, rc, 1, NULL,
                                                 -1, 1);
             }
-            Py_END_ALLOW_THREADS;
         }
 #endif /* PASE */
     }
@@ -16337,9 +17345,9 @@ static PyObject *ibm_db_fetch_row(PyObject *self, PyObject *args)
         LogMsg(DEBUG, messageStr);
         Py_BEGIN_ALLOW_THREADS;
         rc = SQLFetch((SQLHSTMT)stmt_res->hstmt);
+        Py_END_ALLOW_THREADS;
         snprintf(messageStr, sizeof(messageStr), "SQLFetch returned with rc: %d", rc);
         LogMsg(DEBUG, messageStr);
-        Py_END_ALLOW_THREADS;
     }
 
     if (rc == SQL_SUCCESS || rc == SQL_SUCCESS_WITH_INFO)
@@ -16744,6 +17752,13 @@ static PyObject *ibm_db_zload_begin(PyObject *self, PyObject *args)
 
 #ifdef __MVS__
     load_stmt = getUnicodeDataAsSQLCHAR(py_load_stmt_unicode, &isNewBuffer);
+    if (load_stmt == NULL)
+    {
+        LogMsg(ERROR, "Failed to convert load_stmt");
+        Py_DECREF(py_load_stmt_unicode);
+        LogMsg(INFO, "exit zload_begin()");
+        return NULL;
+    }
     Py_BEGIN_ALLOW_THREADS;
     rc = SQLSetStmtAttr((SQLHSTMT)stmt_res->hstmt,
                         (SQLINTEGER)SQL_ATTR_DB2ZLOAD_LOADSTMT,
@@ -16754,6 +17769,13 @@ static PyObject *ibm_db_zload_begin(PyObject *self, PyObject *args)
     LogMsg(DEBUG, messageStr);
 #else
     load_stmt = getUnicodeDataAsSQLWCHAR(py_load_stmt_unicode, &isNewBuffer, NULL);
+    if (load_stmt == NULL)
+    {
+        LogMsg(ERROR, "Failed to convert load_stmt");
+        Py_DECREF(py_load_stmt_unicode);
+        LogMsg(INFO, "exit zload_begin()");
+        return NULL;
+    }
     Py_BEGIN_ALLOW_THREADS;
     rc = SQLSetStmtAttrW((SQLHSTMT)stmt_res->hstmt,
                          (SQLINTEGER)SQL_ATTR_DB2ZLOAD_LOADSTMT,
@@ -16800,6 +17822,13 @@ static PyObject *ibm_db_zload_begin(PyObject *self, PyObject *args)
         }
 #ifdef __MVS__
         utility_id = getUnicodeDataAsSQLCHAR(py_utility_id_unicode, &isUtilityNewBuffer);
+        if (utility_id == NULL)
+        {
+            LogMsg(ERROR, "Failed to convert utility_id");
+            Py_DECREF(py_utility_id_unicode);
+            LogMsg(INFO, "exit zload_begin()");
+            return NULL;
+        }
         Py_BEGIN_ALLOW_THREADS;
         rc = SQLSetStmtAttr((SQLHSTMT)stmt_res->hstmt,
                             (SQLINTEGER)SQL_ATTR_DB2ZLOAD_UTILITYID,
@@ -16810,6 +17839,13 @@ static PyObject *ibm_db_zload_begin(PyObject *self, PyObject *args)
         LogMsg(DEBUG, messageStr);
 #else
         utility_id = getUnicodeDataAsSQLWCHAR(py_utility_id_unicode, &isUtilityNewBuffer, NULL);
+        if (utility_id == NULL)
+        {
+            LogMsg(ERROR, "Failed to convert utility_id");
+            Py_DECREF(py_utility_id_unicode);
+            LogMsg(INFO, "exit zload_begin()");
+            return NULL;
+        }
         Py_BEGIN_ALLOW_THREADS;
         rc = SQLSetStmtAttrW((SQLHSTMT)stmt_res->hstmt,
                              (SQLINTEGER)SQL_ATTR_DB2ZLOAD_UTILITYID,
@@ -18669,10 +19705,10 @@ static PyObject *ibm_db_active(PyObject *self, PyObject *args)
         Py_BEGIN_ALLOW_THREADS;
         rc = SQLGetConnectAttr(conn_res->hdbc, SQL_ATTR_PING_DB,
                                (SQLPOINTER)&conn_alive, 0, NULL);
+        Py_END_ALLOW_THREADS;
         snprintf(messageStr, sizeof(messageStr),
                  "SQLGetConnectAttr executed: rc=%d, conn_alive=%d", rc, conn_alive);
         LogMsg(DEBUG, messageStr);
-        Py_END_ALLOW_THREADS;
         if (rc == SQL_ERROR)
         {
             snprintf(messageStr, sizeof(messageStr),
@@ -18975,6 +20011,12 @@ static PyObject *ibm_db_get_option(PyObject *self, PyObject *args)
         }
         else
         {
+            if (!PyObject_TypeCheck(conn_or_stmt, &stmt_handleType))
+            {
+                LogMsg(ERROR, "Supplied statement object parameter is invalid");
+                PyErr_SetString(PyExc_Exception, "Supplied statement object parameter is invalid");
+                return NULL;
+            }
             stmt_res = (stmt_handle *)conn_or_stmt;
             snprintf(messageStr, sizeof(messageStr), "Statement handle is valid. stmt_res: %p", (void *)stmt_res);
             LogMsg(DEBUG, messageStr);
@@ -19195,7 +20237,7 @@ static void _build_client_err_list(error_msg_node *head_error_list, char *err_ms
     error_msg_node *tmp_err = NULL, *curr_err = head_error_list->next, *prv_err = NULL;
     tmp_err = ALLOC(error_msg_node);
     memset(tmp_err, 0, sizeof(error_msg_node));
-    strcpy(tmp_err->err_msg, err_msg);
+    snprintf(tmp_err->err_msg, sizeof(tmp_err->err_msg), "%s", err_msg);
     tmp_err->next = NULL;
     while (curr_err != NULL)
     {
@@ -19232,6 +20274,7 @@ static PyObject *ibm_db_execute_many(PyObject *self, PyObject *args)
     PyObject *data = NULL;
     error_msg_node *head_error_list = NULL;
     int err_count = 0;
+    PyObject *conv_exc_type = NULL, *conv_exc_value = NULL, *conv_exc_tb = NULL;
 
     int rc;
     int i = 0;
@@ -19285,7 +20328,11 @@ static PyObject *ibm_db_execute_many(PyObject *self, PyObject *args)
         Py_END_ALLOW_THREADS;
 
         _python_ibm_db_clear_stmt_err_cache();
-        stmt_res->head_cache_list = NULL;
+        /* Drop the parameter bindings before freeing the buffers they point to */
+        Py_BEGIN_ALLOW_THREADS;
+        SQLFreeStmt((SQLHSTMT)stmt_res->hstmt, SQL_RESET_PARAMS);
+        Py_END_ALLOW_THREADS;
+        _python_ibm_db_clear_param_cache(stmt_res);
         stmt_res->current_node = NULL;
 
         /* Bind parameters */
@@ -19455,7 +20502,7 @@ static PyObject *ibm_db_execute_many(PyObject *self, PyObject *args)
                             for (i_tmp = i + 1; i_tmp < numOfRows; i_tmp++)
                             {
                                 param_tmp = PyTuple_GET_ITEM(params, i_tmp);
-                                if (!PyTuple_Check(param_tmp))
+                                if (!PyTuple_Check(param_tmp) || PyTuple_GET_SIZE(param_tmp) <= j)
                                 {
                                     continue;
                                 }
@@ -19564,6 +20611,19 @@ static PyObject *ibm_db_execute_many(PyObject *self, PyObject *args)
                     }
                     if (rc != SQL_SUCCESS)
                     {
+                        /* Hold the UnicodeEncodeError of a str that cannot be
+                         * converted; it is raised when the batch is finished */
+                        if (rc == BIND_CONVERSION_ERROR)
+                        {
+                            if (conv_exc_type == NULL)
+                            {
+                                PyErr_Fetch(&conv_exc_type, &conv_exc_value, &conv_exc_tb);
+                            }
+                            else
+                            {
+                                PyErr_Clear();
+                            }
+                        }
                         sprintf(error, "Binding Error 1: %s",
                                 IBM_DB_G(__python_stmt_err_msg));
                         LogMsg(ERROR, error);
@@ -19591,6 +20651,9 @@ static PyObject *ibm_db_execute_many(PyObject *self, PyObject *args)
                     LogMsg(DEBUG, messageStr);
                     if (rc != SQL_SUCCESS)
                     {
+                        Py_XDECREF(conv_exc_type);
+                        Py_XDECREF(conv_exc_value);
+                        Py_XDECREF(conv_exc_tb);
                         return NULL;
                     }
                 }
@@ -19600,6 +20663,9 @@ static PyObject *ibm_db_execute_many(PyObject *self, PyObject *args)
                     rc = _python_ibm_db_refresh_otel_context(stmt_res->conn_res);
                     if (rc == SQL_ERROR)
                     {
+                        Py_XDECREF(conv_exc_type);
+                        Py_XDECREF(conv_exc_value);
+                        Py_XDECREF(conv_exc_tb);
                         return NULL;
                     }
                     Py_BEGIN_ALLOW_THREADS;
@@ -19709,11 +20775,15 @@ static PyObject *ibm_db_execute_many(PyObject *self, PyObject *args)
                 PyMem_Del(tmp_err);
             }
         }
-        if (rc != SQL_SUCCESS || err_count != 0)
+        if (rc != SQL_SUCCESS || err_count != 0 || conv_exc_type != NULL)
         {
             LogMsg(ERROR, "Errors encountered during execution");
             PyMem_Del(data_type);
             PyMem_Del(ref_data_type);
+            if (conv_exc_type != NULL)
+            {
+                PyErr_Restore(conv_exc_type, conv_exc_value, conv_exc_tb);
+            }
             return NULL;
         }
     }
@@ -19804,6 +20874,12 @@ static PyObject *ibm_db_callproc(PyObject *self, PyObject *args)
             snprintf(messageStr, sizeof(messageStr), "Connection handle is valid. conn_res: %p", (void *)conn_res);
             LogMsg(DEBUG, messageStr);
         }
+        if (!PyUnicode_Check(pyprocName))
+        {
+            LogMsg(ERROR, "Procedure name must be a string");
+            PyErr_SetString(PyExc_Exception, "Procedure name must be a string");
+            return NULL;
+        }
         if (StringObj_Size(pyprocName) == 0)
         {
             LogMsg(ERROR, "Empty Procedure Name");
@@ -19855,7 +20931,7 @@ static PyObject *ibm_db_callproc(PyObject *self, PyObject *args)
             sql = PyUnicode_Concat(subsql2, subsql1);
             Py_XDECREF(subsql1);
             Py_XDECREF(subsql2);
-            snprintf(messageStr, sizeof(messageStr), "Constructed SQL statement: %s", PyUnicode_AsUTF8(sql));
+            snprintf(messageStr, sizeof(messageStr), "Constructed SQL statement: %s", LogUTF8Str(sql));
             LogMsg(DEBUG, messageStr);
             stmt_res = (stmt_handle *)_python_ibm_db_prepare_helper(conn_res, sql, NULL);
             PyMem_Del(strsubsql);
@@ -19896,7 +20972,7 @@ static PyObject *ibm_db_callproc(PyObject *self, PyObject *args)
             sql = PyUnicode_Concat(subsql2, subsql1);
             Py_XDECREF(subsql1);
             Py_XDECREF(subsql2);
-            snprintf(messageStr, sizeof(messageStr), "Constructed SQL statement (no parameters): %s", PyUnicode_AsUTF8(sql));
+            snprintf(messageStr, sizeof(messageStr), "Constructed SQL statement (no parameters): %s", LogUTF8Str(sql));
             LogMsg(DEBUG, messageStr);
             stmt_res = (stmt_handle *)_python_ibm_db_prepare_helper(conn_res, sql, NULL);
             Py_XDECREF(sql);
@@ -20042,7 +21118,27 @@ static PyObject *ibm_db_callproc(PyObject *self, PyObject *args)
                             }
                             else if (!NIL_P(tmp_curr->uvalue))
                             {
-                                PyObject *unicode_value = getSQLWCharAsPyUnicodeObject(tmp_curr->uvalue, tmp_curr->bind_indicator);
+                                /* After truncation the indicator gives the full length;
+                                 * decode only what the driver wrote into the buffer:
+                                 * BufferLength bytes for binary data, less the
+                                 * terminator for character data. */
+                                SQLINTEGER out_len = tmp_curr->bind_indicator;
+                                SQLUINTEGER out_max = tmp_curr->ivalue;
+                                if (tmp_curr->data_type != SQL_BLOB && tmp_curr->data_type != SQL_BINARY &&
+                                    tmp_curr->data_type != SQL_VARBINARY
+#ifndef PASE
+                                    && tmp_curr->data_type != SQL_LONGVARBINARY
+#endif
+                                    )
+                                {
+                                    /* whole SQLWCHAR units, less the terminator */
+                                    out_max = (out_max / sizeof(SQLWCHAR) > 0) ? (out_max / sizeof(SQLWCHAR) - 1) * sizeof(SQLWCHAR) : 0;
+                                }
+                                if (out_len > 0 && (SQLUINTEGER)out_len > out_max)
+                                {
+                                    out_len = (SQLINTEGER)out_max;
+                                }
+                                PyObject *unicode_value = getSQLWCharAsPyUnicodeObject(tmp_curr->uvalue, out_len);
                                 if (unicode_value == NULL)
                                 {
                                     LogMsg(ERROR, "Unicode conversion failed for OUT/INOUT parameter");
@@ -20126,7 +21222,11 @@ static PyObject *ibm_db_check_function_support(PyObject *self, PyObject *args)
     PyObject *py_funtion_id = NULL;
     int funtion_id = 0;
     conn_handle *conn_res = NULL;
-    int supported = 0;
+    /* SQLGetFunctions fills SQL_API_ODBC3_ALL_FUNCTIONS_SIZE SQLUSMALLINTs for
+     * SQL_API_ODBC3_ALL_FUNCTIONS, and 100 for SQL_API_ALL_FUNCTIONS. */
+    SQLUSMALLINT supported[SQL_API_ODBC3_ALL_FUNCTIONS_SIZE] = {0};
+    int is_supported = 0;
+    int i = 0;
     int rc = 0;
 
     if (!PyArg_ParseTuple(args, "OO", &py_conn_res, &py_funtion_id))
@@ -20174,10 +21274,25 @@ static PyObject *ibm_db_check_function_support(PyObject *self, PyObject *args)
         }
 
         Py_BEGIN_ALLOW_THREADS;
-        rc = SQLGetFunctions(conn_res->hdbc, (SQLUSMALLINT)funtion_id, (SQLUSMALLINT *)&supported);
+        rc = SQLGetFunctions(conn_res->hdbc, (SQLUSMALLINT)funtion_id, supported);
         Py_END_ALLOW_THREADS;
+        if (funtion_id == SQL_API_ALL_FUNCTIONS || funtion_id == SQL_API_ODBC3_ALL_FUNCTIONS)
+        {
+            for (i = 0; i < SQL_API_ODBC3_ALL_FUNCTIONS_SIZE; i++)
+            {
+                if (supported[i] != 0)
+                {
+                    is_supported = 1;
+                    break;
+                }
+            }
+        }
+        else
+        {
+            is_supported = (supported[0] == SQL_TRUE);
+        }
         snprintf(messageStr, sizeof(messageStr), "Called SQLGetFunctions with parameters: ConnectionHandle=%p, FunctionID=%d, and returned rc=%d, supported=%d",
-                 conn_res->hdbc, funtion_id, rc, supported);
+                 conn_res->hdbc, funtion_id, rc, is_supported);
         LogMsg(DEBUG, messageStr);
         if (rc == SQL_ERROR)
         {
@@ -20186,7 +21301,7 @@ static PyObject *ibm_db_check_function_support(PyObject *self, PyObject *args)
         }
         else
         {
-            if (supported == SQL_TRUE)
+            if (is_supported)
             {
                 LogMsg(INFO, "exit check_function_support()");
                 Py_RETURN_TRUE;
@@ -20413,7 +21528,10 @@ static int _python_get_variable_type(PyObject *variable_value)
 static PyObject *ibm_db_debug(PyObject *self, PyObject *args)
 {
     LogMsg(INFO, "entry debug()");
-    _python_ibm_db_debug(self, args);
+    if (_python_ibm_db_debug(self, args) != 0)
+    {
+        return NULL;
+    }
     LogMsg(INFO, "exit debug()");
     Py_RETURN_NONE;
 }
@@ -20648,6 +21766,8 @@ static PyObject* ibm_db_fetch_callproc(PyObject* self, PyObject* args)
                         curr->bind_indicator_array[i] != SQL_NULL_DATA &&
                         curr->bind_indicator_array[i] != SQL_NO_TOTAL) {
                         int max_precn = (curr->data_type == SQL_DECIMAL) ? MAX_PRECISION : curr->param_size;
+                        /* svalue lists are read at the stride they were bound with */
+                        SQLUINTEGER sv_stride = curr->svalue_stride ? (SQLUINTEGER)curr->svalue_stride : curr->param_size;
 
                         switch (curr->data_type) {
 							case SQL_CHAR: {
@@ -20685,7 +21805,7 @@ static PyObject* ibm_db_fetch_callproc(PyObject* self, PyObject* args)
 
                                 else if (curr->svalue) {
                                     LogMsg(DEBUG, "Processing SQL_CHAR array element using svalue");
-                                    char *elem_ptr = curr->svalue + i * curr->param_size;
+                                    char *elem_ptr = curr->svalue + i * sv_stride;
                                     size_t max_len = curr->param_size;
                                     size_t actual_len;
 #ifndef __MVS__
@@ -20753,7 +21873,7 @@ static PyObject* ibm_db_fetch_callproc(PyObject* self, PyObject* args)
                                     }
                                } else if (curr->svalue) {
                                      LogMsg(DEBUG, "Processing SQL_VARCHAR array element using svalue");
-                                     char *elem_ptr = curr->svalue + i * curr->param_size;
+                                     char *elem_ptr = curr->svalue + i * sv_stride;
                                      size_t max_len = curr->param_size;
                                      size_t actual_len;
 #ifndef __MVS__
@@ -20801,7 +21921,7 @@ static PyObject* ibm_db_fetch_callproc(PyObject* self, PyObject* args)
                                     }
                                 } else if(curr->svalue){
                                     LogMsg(DEBUG, "Processing SQL_BINARY/SQL_VARBINARY/SQL_LONGVARBINARY array element using svalue");
-                                    char *elem_ptr = curr->svalue + i * curr->param_size;
+                                    char *elem_ptr = curr->svalue + i * sv_stride;
                                     size_t actual_len;
 #ifndef __MVS__
                                     actual_len = strnlen(elem_ptr, curr->param_size);
@@ -20833,7 +21953,7 @@ static PyObject* ibm_db_fetch_callproc(PyObject* self, PyObject* args)
                                     elem = PyBytes_FromStringAndSize(elem_ptr, (Py_ssize_t)ind_len);
                                 } else if (curr->svalue) {
                                     LogMsg(DEBUG, "Processing SQL_BLOB array element using svalue");
-                                    char *ptr = curr->svalue + i * curr->param_size;
+                                    char *ptr = curr->svalue + i * sv_stride;
                                     elem = PyBytes_FromStringAndSize(ptr, (Py_ssize_t)ind_len);
                                 } else {
                                     Py_INCREF(Py_None);
@@ -20874,7 +21994,7 @@ static PyObject* ibm_db_fetch_callproc(PyObject* self, PyObject* args)
                                     }
                                 } else if (curr->svalue) {
                                     LogMsg(DEBUG, "Processing SQL_CLOB array element using svalue");
-                                    char *ptr = curr->svalue + i * curr->param_size;
+                                    char *ptr = curr->svalue + i * sv_stride;
                                     /* svalue path means data was bound as bytes (PYTHON_STRING) â€” return bytes */
                                     elem = PyBytes_FromStringAndSize(ptr, ind_len);
                                     snprintf(messageStr, sizeof(messageStr), "Array fetch exit: index=%d, elem=%p", i, (void*)elem);
@@ -20890,8 +22010,9 @@ static PyObject* ibm_db_fetch_callproc(PyObject* self, PyObject* args)
                             case SQL_BIGINT: {
                                 LogMsg(DEBUG, "Processing SQL_BIGINT array element");
                                 char tempStr[64] = {0};
-                                int copy_len = (MAX_PRECISION < sizeof(tempStr) - 1) ? MAX_PRECISION : sizeof(tempStr) - 1;
-                                memcpy(tempStr, curr->svalue + i * MAX_PRECISION, copy_len);
+                                int bigint_stride = curr->svalue_stride ? curr->svalue_stride : MAX_PRECISION;
+                                int copy_len = (bigint_stride < sizeof(tempStr) - 1) ? bigint_stride : sizeof(tempStr) - 1;
+                                memcpy(tempStr, curr->svalue + i * bigint_stride, copy_len);
                                 tempStr[copy_len] = '\0';
                                 snprintf(messageStr, sizeof(messageStr),"BIGINT buffer at index %d: '%s' (copy_len=%d)", i, tempStr, copy_len);
                                 LogMsg(DEBUG, messageStr);
@@ -20923,8 +22044,10 @@ static PyObject* ibm_db_fetch_callproc(PyObject* self, PyObject* args)
                                 LogMsg(DEBUG, "Processing SQL_DECIMAL/SQL_NUMERIC/SQL_DECFLOAT array element");
                                 if (curr->svalue != NULL) {
                                     char tempStr[128] = {0};
-                                    memcpy(tempStr, curr->svalue + i * max_precn, max_precn);
-                                    tempStr[max_precn - 1] = '\0';
+                                    int dec_stride = curr->svalue_stride ? curr->svalue_stride : max_precn;
+                                    int dec_copy = (dec_stride < (int)sizeof(tempStr)) ? dec_stride : (int)sizeof(tempStr);
+                                    memcpy(tempStr, curr->svalue + i * dec_stride, dec_copy);
+                                    tempStr[dec_copy - 1] = '\0';
 
                                     int len = strlen(tempStr);
                                     while (len > 0 && tempStr[len - 1] == ' ') {
@@ -21015,7 +22138,7 @@ static PyObject* ibm_db_fetch_callproc(PyObject* self, PyObject* args)
                             if(curr->svalue){
                                 snprintf(messageStr, sizeof(messageStr), "Processing %s array element using svalue", timestamp_type);
                                 LogMsg(DEBUG, messageStr);
-                                char *elem_ptr = curr->svalue + i * curr->param_size;
+                                char *elem_ptr = curr->svalue + i * sv_stride;
                                 size_t max_len = curr->param_size;
                                 size_t actual_len;
 #ifndef __MVS__
@@ -21164,6 +22287,13 @@ static PyObject* ibm_db_fetch_callproc(PyObject* self, PyObject* args)
                     if (curr->uvalue) {
                         LogMsg(DEBUG, "Processing SQL_CHAR scalar parameter using uvalue");
                         SQLLEN ind_len = (curr->bind_indicator > 0) ? curr->bind_indicator : curr->ivalue;
+                        /* Truncated output: the driver wrote whole SQLWCHAR units
+                         * up to BufferLength, less the terminator */
+                        SQLULEN wchar_max = (curr->ivalue / sizeof(SQLWCHAR) > 0) ?
+                            (curr->ivalue / sizeof(SQLWCHAR) - 1) * sizeof(SQLWCHAR) : 0;
+                        if (curr->bind_indicator > 0 && (SQLULEN)curr->bind_indicator > wchar_max) {
+                            ind_len = wchar_max;
+                        }
                         snprintf(messageStr, sizeof(messageStr),"Scalar fetch: ind_len=%ld, curr->uvalue=%p, param_size=%d",
                             (long)ind_len, (void*)curr->uvalue, curr->param_size);
                         LogMsg(DEBUG, messageStr);
@@ -21192,6 +22322,11 @@ static PyObject* ibm_db_fetch_callproc(PyObject* self, PyObject* args)
                     else if (curr->svalue) {
                         LogMsg(DEBUG, "Processing SQL_CHAR scalar parameter using svalue");
                         SQLLEN sval_len = (curr->bind_indicator > 0) ? curr->bind_indicator : curr->ivalue;
+                        /* Truncated output: the driver wrote up to BufferLength,
+                         * less the terminator */
+                        if (curr->bind_indicator > 0 && curr->ivalue > 0 && (SQLULEN)sval_len >= curr->ivalue) {
+                            sval_len = curr->ivalue - 1;
+                        }
                         /* svalue path means data was bound as bytes (PYTHON_STRING) â€” return bytes */
                         pyVal = PyBytes_FromStringAndSize(curr->svalue, sval_len);
                     }
@@ -21211,6 +22346,13 @@ static PyObject* ibm_db_fetch_callproc(PyObject* self, PyObject* args)
                            len++;
                         }
                         actual_len = (curr->bind_indicator && curr->bind_indicator > 0) ? curr->bind_indicator : len * sizeof(SQLWCHAR);
+                        /* Truncated output: the driver wrote whole SQLWCHAR units
+                         * up to BufferLength, less the terminator */
+                        SQLULEN wchar_max = (curr->ivalue / sizeof(SQLWCHAR) > 0) ?
+                            (curr->ivalue / sizeof(SQLWCHAR) - 1) * sizeof(SQLWCHAR) : 0;
+                        if (curr->bind_indicator > 0 && (SQLULEN)actual_len > wchar_max) {
+                            actual_len = wchar_max;
+                        }
                         PyObject *tmp = PyUnicode_DecodeUTF16((const char *)elem_ptr, actual_len, "strict", NULL);
                         if (tmp) {
                             pyVal = tmp;
@@ -21236,6 +22378,10 @@ static PyObject* ibm_db_fetch_callproc(PyObject* self, PyObject* args)
                 case SQL_BINARY:
                 case SQL_VARBINARY:{
                     SQLLEN bin_len = (curr->bind_indicator > 0) ? curr->bind_indicator : curr->ivalue;
+                    /* Truncated output: the driver wrote up to BufferLength */
+                    if (bin_len > (SQLLEN)curr->ivalue) {
+                        bin_len = curr->ivalue;
+                    }
                     if (curr->uvalue) {
                         LogMsg(DEBUG, "Processing SQL_LONGVARBINARY/SQL_BINARY/SQL_VARBINARY scalar parameter using uvalue");
                         pyVal = PyBytes_FromStringAndSize((char *)curr->uvalue, bin_len);
@@ -21256,6 +22402,10 @@ static PyObject* ibm_db_fetch_callproc(PyObject* self, PyObject* args)
                         ind_len = curr->bind_indicator;
                     else
                         ind_len = curr->ivalue;
+                    /* Truncated output: the driver wrote up to BufferLength */
+                    if (ind_len > (SQLLEN)curr->ivalue) {
+                        ind_len = curr->ivalue;
+                    }
                     if (curr->uvalue) {
                         LogMsg(DEBUG, "Processing SQL_BLOB scalar parameter using uvalue (raw bytes)");
                         char *elem_ptr = (char *)curr->uvalue;
@@ -21272,15 +22422,25 @@ static PyObject* ibm_db_fetch_callproc(PyObject* self, PyObject* args)
                 case SQL_DBCLOB:
                 case SQL_CLOB: {
                     SQLLEN ind_len;
+                    int from_indicator = 1;
                     if (curr->bind_indicator_array && curr->bind_indicator_array[0] > 0)
                         ind_len = curr->bind_indicator_array[0];
                     else if (curr->bind_indicator > 0)
                         ind_len = curr->bind_indicator;
-                    else
+                    else {
                         ind_len = curr->ivalue;
+                        from_indicator = 0;
+                    }
                     if (curr->uvalue) {
                         LogMsg(DEBUG, "Processing SQL_CLOB scalar parameter using uvalue");
                         SQLWCHAR *elem_ptr = curr->uvalue;
+                        /* Truncated output: the driver wrote whole SQLWCHAR units
+                         * up to BufferLength, less the terminator */
+                        SQLULEN wchar_max = (curr->ivalue / sizeof(SQLWCHAR) > 0) ?
+                            (curr->ivalue / sizeof(SQLWCHAR) - 1) * sizeof(SQLWCHAR) : 0;
+                        if (from_indicator && (SQLULEN)ind_len > wchar_max) {
+                            ind_len = wchar_max;
+                        }
                         /* ind_len is in bytes; pass directly to getSQLWCharAsPyUnicodeObject */
                         pyVal = getSQLWCharAsPyUnicodeObject(elem_ptr, ind_len);
                         if (!pyVal) {
@@ -21295,6 +22455,11 @@ static PyObject* ibm_db_fetch_callproc(PyObject* self, PyObject* args)
                         }
                     } else if (curr->svalue) {
                         LogMsg(DEBUG, "Processing SQL_CLOB scalar parameter using svalue");
+                        /* Truncated output: the driver wrote up to BufferLength,
+                         * less the terminator */
+                        if (from_indicator && curr->ivalue > 0 && (SQLULEN)ind_len >= curr->ivalue) {
+                            ind_len = curr->ivalue - 1;
+                        }
                         /* svalue path means data was bound as bytes (PYTHON_STRING) â€” return bytes */
                         pyVal = PyBytes_FromStringAndSize(curr->svalue, ind_len);
                     }
@@ -21342,6 +22507,13 @@ static PyObject* ibm_db_fetch_callproc(PyObject* self, PyObject* args)
                         /* Data was bound through UNICODE/WCHAR path â€” decode to UTF-8 string */
                         LogMsg(DEBUG, "Processing SQL_DECIMAL scalar using uvalue (WCHAR path)");
                         SQLLEN ind_len = (curr->bind_indicator > 0) ? curr->bind_indicator : curr->ivalue;
+                        /* Truncated output: the driver wrote whole SQLWCHAR units
+                         * up to BufferLength, less the terminator */
+                        SQLULEN wchar_max = (curr->ivalue / sizeof(SQLWCHAR) > 0) ?
+                            (curr->ivalue / sizeof(SQLWCHAR) - 1) * sizeof(SQLWCHAR) : 0;
+                        if (curr->bind_indicator > 0 && (SQLULEN)curr->bind_indicator > wchar_max) {
+                            ind_len = wchar_max;
+                        }
                         PyObject *pyStr = getSQLWCharAsPyUnicodeObject(curr->uvalue, ind_len);
                         if (pyStr) {
                             const char *utf8 = PyUnicode_AsUTF8(pyStr);
@@ -21796,6 +22968,14 @@ static PyObject *ibm_db_connect_coordinated(PyObject *self, PyObject *args)
     databaseObj = PyUnicode_FromObject(databaseObj);
     uidObj = PyUnicode_FromObject(uidObj);
     passwordObj = PyUnicode_FromObject(passwordObj);
+    /* A database that is not a string is reported further down */
+    if (databaseObj != NULL && (uidObj == NULL || passwordObj == NULL))
+    {
+        Py_DECREF(databaseObj);
+        Py_XDECREF(uidObj);
+        Py_XDECREF(passwordObj);
+        return NULL;
+    }
 
     /* Allocate conn_handle */
     conn_res = PyObject_NEW(conn_handle, &conn_handleType);
@@ -21860,6 +23040,16 @@ static PyObject *ibm_db_connect_coordinated(PyObject *self, PyObject *args)
     }
 
     database = getUnicodeDataAsSQLWCHAR(databaseObj, &isNewBuffer, NULL);
+    if (database == NULL)
+    {
+        LogMsg(ERROR, "Failed to convert database parameter");
+        SQLFreeHandle(SQL_HANDLE_DBC, conn_res->hdbc);
+        Py_DECREF(conn_res);
+        Py_XDECREF(databaseObj);
+        Py_XDECREF(uidObj);
+        Py_XDECREF(passwordObj);
+        return NULL;
+    }
     if (PyUnicode_Contains(databaseObj, PyUnicode_FromString("=")) > 0)
     {
         Py_BEGIN_ALLOW_THREADS;
@@ -21871,7 +23061,25 @@ static PyObject *ibm_db_connect_coordinated(PyObject *self, PyObject *args)
     else
     {
         uid = getUnicodeDataAsSQLWCHAR(uidObj, &isNewBuffer, NULL);
-        password = getUnicodeDataAsSQLWCHAR(passwordObj, &isNewBuffer, NULL);
+        if (uid != NULL)
+        {
+            password = getUnicodeDataAsSQLWCHAR(passwordObj, &isNewBuffer, NULL);
+        }
+        if (uid == NULL || password == NULL)
+        {
+            LogMsg(ERROR, "Failed to convert uid or password parameter");
+            if (isNewBuffer)
+            {
+                PyMem_Del(database);
+                PyMem_Del(uid);
+            }
+            SQLFreeHandle(SQL_HANDLE_DBC, conn_res->hdbc);
+            Py_DECREF(conn_res);
+            Py_XDECREF(databaseObj);
+            Py_XDECREF(uidObj);
+            Py_XDECREF(passwordObj);
+            return NULL;
+        }
         Py_BEGIN_ALLOW_THREADS;
         rc = SQLConnectW((SQLHDBC)conn_res->hdbc,
                          database, SQL_NTS,
