@@ -5365,12 +5365,11 @@ static int _python_ibm_db_debug(PyObject *self, PyObject *args)
             return -1;
         }
         strcpy(newName, name);
-        fileName = newName;
-        debug_mode = 1; // Enable debug mode
         // Open the file and do debugging
-        FILE *log_file = fopen(fileName, "w");
+        FILE *log_file = fopen(newName, "w");
         if (log_file == NULL)
         {
+            PyMem_Free(newName);
             PyErr_SetString(PyExc_IOError, "Failed to open the log file");
             return -1;
         }
@@ -5378,6 +5377,8 @@ static int _python_ibm_db_debug(PyObject *self, PyObject *args)
         {
             fclose(log_file);
         }
+        fileName = newName;
+        debug_mode = 1; // Enable debug mode
     }
     else
     {
@@ -12036,11 +12037,11 @@ static int _python_ibm_db_bind_data(stmt_handle *stmt_res, param_node *curr, PyO
                 int max_precn = 0;
 
                 if (curr->data_type == SQL_DECIMAL)
-                    max_precn = MAX_PRECISION;
+                    max_precn = MAX_PRECISION + 3; /* sign, decimal point, terminator */
                 else // SQL_DECFLOAT
                     max_precn = curr->param_size;
 
-                /* Each slot must hold the longest item */
+                /* Each slot must hold the longest item and a terminator. */
                 for (i = 0; i < n; i++)
                 {
                     item = PyList_GetItem(bind_data, i);
@@ -12058,9 +12059,9 @@ static int _python_ibm_db_bind_data(stmt_handle *stmt_res, param_node *curr, PyO
                         if (str_item != NULL)
                         {
                             size_t item_len = strlen(PyBytes_AsString(str_item));
-                            if (item_len > (size_t)max_precn)
+                            if (item_len >= (size_t)max_precn)
                             {
-                                max_precn = (int)item_len;
+                                max_precn = (int)item_len + 1;
                             }
                             Py_DECREF(str_item);
                         }
@@ -12111,9 +12112,9 @@ static int _python_ibm_db_bind_data(stmt_handle *stmt_res, param_node *curr, PyO
                         svalue = PyBytes_AsString(tempobj);
                         curr->ivalue = strlen(svalue);
                         /* The item may have grown since the slots were sized */
-                        if (curr->ivalue > (SQLUINTEGER)max_precn)
+                        if (curr->ivalue >= (SQLUINTEGER)max_precn)
                         {
-                            curr->ivalue = max_precn;
+                            curr->ivalue = max_precn - 1;
                         }
                         memcpy(curr->svalue + (i * max_precn), svalue, curr->ivalue);
                         valueType = SQL_C_CHAR;
@@ -21278,6 +21279,7 @@ static PyObject *ibm_db_check_function_support(PyObject *self, PyObject *args)
         Py_END_ALLOW_THREADS;
         if (funtion_id == SQL_API_ALL_FUNCTIONS || funtion_id == SQL_API_ODBC3_ALL_FUNCTIONS)
         {
+            /* The public API returns one bool, not the driver's full array. */
             for (i = 0; i < SQL_API_ODBC3_ALL_FUNCTIONS_SIZE; i++)
             {
                 if (supported[i] != 0)
@@ -22045,9 +22047,9 @@ static PyObject* ibm_db_fetch_callproc(PyObject* self, PyObject* args)
                                 if (curr->svalue != NULL) {
                                     char tempStr[128] = {0};
                                     int dec_stride = curr->svalue_stride ? curr->svalue_stride : max_precn;
-                                    int dec_copy = (dec_stride < (int)sizeof(tempStr)) ? dec_stride : (int)sizeof(tempStr);
+                                    int dec_copy = (dec_stride < (int)sizeof(tempStr) - 1) ? dec_stride : (int)sizeof(tempStr) - 1;
                                     memcpy(tempStr, curr->svalue + i * dec_stride, dec_copy);
-                                    tempStr[dec_copy - 1] = '\0';
+                                    tempStr[dec_copy] = '\0';
 
                                     int len = strlen(tempStr);
                                     while (len > 0 && tempStr[len - 1] == ' ') {
@@ -22945,6 +22947,8 @@ static PyObject *ibm_db_connect_coordinated(PyObject *self, PyObject *args)
     SQLWCHAR *uid = NULL;
     SQLWCHAR *password = NULL;
     int isNewBuffer = 0;
+    int dbc_allocated = 0;
+    Py_ssize_t equal_pos;
 
     if (!PyArg_ParseTuple(args, "OOOO", &py_env_res, &databaseObj, &uidObj, &passwordObj))
     {
@@ -22966,14 +22970,22 @@ static PyObject *ibm_db_connect_coordinated(PyObject *self, PyObject *args)
     }
 
     databaseObj = PyUnicode_FromObject(databaseObj);
+    if (databaseObj == NULL)
+    {
+        PyErr_SetString(PyExc_Exception, "Database parameter is required");
+        return NULL;
+    }
     uidObj = PyUnicode_FromObject(uidObj);
-    passwordObj = PyUnicode_FromObject(passwordObj);
-    /* A database that is not a string is reported further down */
-    if (databaseObj != NULL && (uidObj == NULL || passwordObj == NULL))
+    if (uidObj == NULL)
     {
         Py_DECREF(databaseObj);
-        Py_XDECREF(uidObj);
-        Py_XDECREF(passwordObj);
+        return NULL;
+    }
+    passwordObj = PyUnicode_FromObject(passwordObj);
+    if (passwordObj == NULL)
+    {
+        Py_DECREF(databaseObj);
+        Py_DECREF(uidObj);
         return NULL;
     }
 
@@ -22982,7 +22994,7 @@ static PyObject *ibm_db_connect_coordinated(PyObject *self, PyObject *args)
     if (conn_res == NULL)
     {
         PyErr_SetString(PyExc_Exception, "Failed to allocate connection handle");
-        return NULL;
+        goto cleanup;
     }
 
     /* Use the shared environment handle */
@@ -23017,9 +23029,9 @@ static PyObject *ibm_db_connect_coordinated(PyObject *self, PyObject *args)
     {
         _python_ibm_db_check_sql_errors(env_res->henv, SQL_HANDLE_ENV, rc, 1, NULL, -1, 1);
         PyErr_SetString(PyExc_Exception, "Failed to allocate connection handle from shared environment");
-        Py_DECREF(conn_res);
-        return NULL;
+        goto cleanup;
     }
+    dbc_allocated = 1;
 
     /* Set autocommit OFF (required for coordinated transactions) */
     Py_BEGIN_ALLOW_THREADS;
@@ -23031,26 +23043,18 @@ static PyObject *ibm_db_connect_coordinated(PyObject *self, PyObject *args)
     LogMsg(DEBUG, messageStr);
 
     /* Connect using SQLDriverConnect or SQLConnect */
-    if (NIL_P(databaseObj))
-    {
-        PyErr_SetString(PyExc_Exception, "Database parameter is required");
-        SQLFreeHandle(SQL_HANDLE_DBC, conn_res->hdbc);
-        Py_DECREF(conn_res);
-        return NULL;
-    }
-
     database = getUnicodeDataAsSQLWCHAR(databaseObj, &isNewBuffer, NULL);
     if (database == NULL)
     {
         LogMsg(ERROR, "Failed to convert database parameter");
-        SQLFreeHandle(SQL_HANDLE_DBC, conn_res->hdbc);
-        Py_DECREF(conn_res);
-        Py_XDECREF(databaseObj);
-        Py_XDECREF(uidObj);
-        Py_XDECREF(passwordObj);
-        return NULL;
+        goto cleanup;
     }
-    if (PyUnicode_Contains(databaseObj, PyUnicode_FromString("=")) > 0)
+    equal_pos = PyUnicode_FindChar(databaseObj, '=', 0, PyUnicode_GET_LENGTH(databaseObj), 1);
+    if (equal_pos == -2)
+    {
+        goto cleanup;
+    }
+    if (equal_pos >= 0)
     {
         Py_BEGIN_ALLOW_THREADS;
         rc = SQLDriverConnectW((SQLHDBC)conn_res->hdbc, (SQLHWND)NULL,
@@ -23068,17 +23072,7 @@ static PyObject *ibm_db_connect_coordinated(PyObject *self, PyObject *args)
         if (uid == NULL || password == NULL)
         {
             LogMsg(ERROR, "Failed to convert uid or password parameter");
-            if (isNewBuffer)
-            {
-                PyMem_Del(database);
-                PyMem_Del(uid);
-            }
-            SQLFreeHandle(SQL_HANDLE_DBC, conn_res->hdbc);
-            Py_DECREF(conn_res);
-            Py_XDECREF(databaseObj);
-            Py_XDECREF(uidObj);
-            Py_XDECREF(passwordObj);
-            return NULL;
+            goto cleanup;
         }
         Py_BEGIN_ALLOW_THREADS;
         rc = SQLConnectW((SQLHDBC)conn_res->hdbc,
@@ -23094,14 +23088,36 @@ static PyObject *ibm_db_connect_coordinated(PyObject *self, PyObject *args)
     if (rc != SQL_SUCCESS && rc != SQL_SUCCESS_WITH_INFO)
     {
         _python_ibm_db_check_sql_errors(conn_res->hdbc, SQL_HANDLE_DBC, rc, 1, NULL, -1, 1);
-        SQLFreeHandle(SQL_HANDLE_DBC, conn_res->hdbc);
-        Py_DECREF(conn_res);
-        return NULL;
+        if (!PyErr_Occurred())
+        {
+            PyErr_SetString(PyExc_Exception, "Failed to establish coordinated connection");
+        }
+        goto cleanup;
     }
 
     conn_res->handle_active = 1;
+    PyMem_Free(database);
+    PyMem_Free(uid);
+    PyMem_Free(password);
+    Py_DECREF(databaseObj);
+    Py_DECREF(uidObj);
+    Py_DECREF(passwordObj);
     LogMsg(INFO, "exit connect_coordinated()");
     return (PyObject *)conn_res;
+
+cleanup:
+    if (dbc_allocated)
+    {
+        SQLFreeHandle(SQL_HANDLE_DBC, conn_res->hdbc);
+    }
+    Py_XDECREF(conn_res);
+    PyMem_Free(database);
+    PyMem_Free(uid);
+    PyMem_Free(password);
+    Py_DECREF(databaseObj);
+    Py_DECREF(uidObj);
+    Py_DECREF(passwordObj);
+    return NULL;
 }
 
 

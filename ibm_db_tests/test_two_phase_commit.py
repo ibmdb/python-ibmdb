@@ -63,6 +63,22 @@ def _safe_drop(conn, table, commit_func=None, env=None):
 
 class IbmDbTestCase(unittest.TestCase):
 
+    def test_coordinated_connection_releases_arguments(self):
+        env = ibm_db.alloc_env_handle()
+        dsn = (" " + CONN_STR1)[1:]
+        user = (" " + config.user)[1:]
+        password = (" " + config.password)[1:]
+        before = tuple(sys.getrefcount(value) for value in (dsn, user, password))
+        conn = None
+        try:
+            conn = ibm_db.connect_coordinated(env, dsn, user, password)
+            after = tuple(sys.getrefcount(value) for value in (dsn, user, password))
+            self.assertEqual(after, before)
+        finally:
+            if conn is not None:
+                ibm_db.close(conn)
+            ibm_db.free_env_handle(env)
+
     def test_two_phase_commit(self):
         obj = IbmDbTestFunctions()
         obj.assert_expectf(self.run_test_two_phase_commit)

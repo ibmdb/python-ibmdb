@@ -32,7 +32,8 @@ class IbmDbTestCase(unittest.TestCase):
 
             def drop_objects():
                 for obj in ("TABLE T6802_BINDBUF", "PROCEDURE T6802_BIGSUM",
-                            "PROCEDURE T6802_DECSUM", "PROCEDURE T6802_VCOUT", "PROCEDURE T6802_VCINOUT",
+                            "PROCEDURE T6802_DECSUM", "PROCEDURE T6802_DECINOUT",
+                            "PROCEDURE T6802_VCOUT", "PROCEDURE T6802_VCINOUT",
                             "TYPE T6802_BIGARR", "TYPE T6802_DECARR", "TYPE T6802_VCARR"):
                     try:
                         ibm_db.exec_immediate(conn, "DROP " + obj)
@@ -48,6 +49,8 @@ class IbmDbTestCase(unittest.TestCase):
                                   "BEGIN SET A = ARRAY['p', 'qq', 'rrr']; END")
             ibm_db.exec_immediate(conn, "CREATE PROCEDURE T6802_VCINOUT (IN X INT, INOUT A T6802_VCARR) "
                                   "BEGIN SET A[2] = A[2] || '2'; END")
+            ibm_db.exec_immediate(conn, "CREATE PROCEDURE T6802_DECINOUT (IN X INT, INOUT A T6802_DECARR) "
+                                  "BEGIN SET A[2] = -9999999999999999999999999999999; END")
             for proc, arr in (("T6802_BIGSUM", "T6802_BIGARR"), ("T6802_DECSUM", "T6802_DECARR")):
                 ibm_db.exec_immediate(conn, "CREATE PROCEDURE %s (IN A %s, OUT S VARCHAR(40)) "
                                       "BEGIN DECLARE I INT DEFAULT 1; DECLARE T DECIMAL(31,0) DEFAULT 0; "
@@ -113,6 +116,11 @@ class IbmDbTestCase(unittest.TestCase):
                 ibm_db.bind_param(stmt, 2, values, param_type)
                 ibm_db.execute(stmt)
                 return ibm_db.fetch_callproc(stmt)[2]
+            def decimal_inout_full():
+                values = [Decimal("1234567890123456789012345678901"), Decimal(1)]
+                result = array_out("T6802_DECINOUT", values, ibm_db.SQL_PARAM_INPUT_OUTPUT)
+                return result == [values[0], Decimal("-9999999999999999999999999999999")]
+            attempt("decimal array inout full:", decimal_inout_full)
             attempt("varchar array out:", lambda: array_out("T6802_VCOUT", [b'Z' * 10] * 3, ibm_db.SQL_PARAM_OUTPUT))
             attempt("varchar array out long:", lambda: array_out("T6802_VCOUT", [b'Z' * 50] * 3, ibm_db.SQL_PARAM_OUTPUT))
             attempt("varchar array inout:", lambda: array_out("T6802_VCINOUT", [b'abc', b'de'], ibm_db.SQL_PARAM_INPUT_OUTPUT))
@@ -181,6 +189,7 @@ class IbmDbTestCase(unittest.TestCase):
 #bigint array second: Exception Statement Execute Failed: [IBM][CLI Driver] CLI0112E  Error in assignment. SQLSTATE=22005 SQLCODE=-99999
 #bigint array valid: 4611686018427387903
 #decimal array 31 digits: 1000000000000000000000000000005
+#decimal array inout full: True
 #varchar array out: [b'p', b'qq', b'rrr']
 #varchar array out long: [b'p', b'qq', b'rrr']
 #varchar array inout: [b'abc', b'de2']

@@ -8,6 +8,7 @@ from __future__ import print_function
 import gc
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -17,6 +18,43 @@ from testfunctions import IbmDbTestFunctions
 
 
 class IbmDbTestCase(unittest.TestCase):
+
+    def test_debug_open_failure_disables_logging(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "missing", "debug.log")
+            script = (
+                "import os, sys\n"
+                "if sys.platform == 'win32' and os.environ.get('IBM_DB_HOME'):\n"
+                "    dll_dir = os.add_dll_directory(os.path.join(os.environ['IBM_DB_HOME'], 'bin'))\n"
+                "import ibm_db\n"
+                "try:\n"
+                "    ibm_db.debug(sys.argv[1])\n"
+                "except OSError:\n"
+                "    pass\n"
+                "else:\n"
+                "    raise AssertionError('debug did not raise OSError')\n"
+                "ibm_db.debug(False)\n"
+            )
+            result = subprocess.run(
+                [sys.executable, "-c", script, path],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertNotIn("Failed to open log file:", result.stdout)
+
+    def test_coordinated_failed_connection_releases_arguments(self):
+        env = ibm_db.alloc_env_handle()
+        dsn = "".join(("x" * 999, "x"))
+        user = "".join(("test", "_user"))
+        password = "".join(("test", "_password"))
+        before = tuple(sys.getrefcount(value) for value in (dsn, user, password))
+        try:
+            for _ in range(10):
+                with self.assertRaises(Exception):
+                    ibm_db.connect_coordinated(env, dsn, user, password)
+            after = tuple(sys.getrefcount(value) for value in (dsn, user, password))
+            self.assertEqual(after, before)
+        finally:
+            ibm_db.free_env_handle(env)
 
     def test_6808_ArgumentValidation(self):
         obj = IbmDbTestFunctions()
