@@ -1898,14 +1898,18 @@ class Cursor(object):
         self._all_stmt_handlers = []
         self.__rowcount = -1
         self._prepare_helper(operation)
+        autocommit = 0
+        autocommit_changed = False
         try:
             autocommit = ibm_db.autocommit(self.conn_handler)
             if autocommit != 0:
                 ibm_db.autocommit(self.conn_handler, 0)
+                autocommit_changed = True
             self.__rowcount = ibm_db.execute_many(self.stmt_handler, seq_parameters)
-            if autocommit != 0:
+            if autocommit_changed:
                 ibm_db.commit(self.conn_handler)
                 ibm_db.autocommit(self.conn_handler, autocommit)
+                autocommit_changed = False
             if self.__rowcount == -1:
                 if ibm_db.conn_errormsg() is not None:
                     error_msg = f"Connection error: {str(ibm_db.conn_errormsg())}"
@@ -1919,6 +1923,18 @@ class Cursor(object):
                     raise self.messages[len(self.messages) - 1]
         except Exception as inst:
             self._set_rowcount()
+            if autocommit_changed:
+                # Autocommit was switched off only for this batch. Undo the
+                # partial batch and switch it back on, so the connection is
+                # left in the state the caller had before executemany().
+                try:
+                    ibm_db.rollback(self.conn_handler)
+                except Exception as rollback_inst:
+                    LogMsg(ERROR, f"Rollback after executemany failure failed: {rollback_inst}")
+                try:
+                    ibm_db.autocommit(self.conn_handler, autocommit)
+                except Exception as restore_inst:
+                    LogMsg(ERROR, f"Restoring autocommit after executemany failure failed: {restore_inst}")
             self.messages.append(Error(inst))
             LogMsg(ERROR, f"Error in executemany: {inst}")
             raise self.messages[len(self.messages) - 1]
