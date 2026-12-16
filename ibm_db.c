@@ -14422,7 +14422,7 @@ static int _python_ibm_db_get_column_by_name(stmt_handle *stmt_res, char *col_na
         snprintf(messageStr, sizeof(messageStr),
                  "Result of _python_ibm_db_get_result_set_info: %d", result);
         LogMsg(DEBUG, messageStr);
-        if (_python_ibm_db_get_result_set_info(stmt_res) < 0)
+        if (result < 0)
         {
             LogMsg(DEBUG, "Failed to get result set info");
             LogMsg(INFO, "exit _python_ibm_db_get_column_by_name()");

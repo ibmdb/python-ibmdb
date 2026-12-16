@@ -1,3 +1,9 @@
+Unreleased
+==========
+
+ * Fix result metadata leaks caused by initializing the column cache twice (Andre Eckardt)
+
+
 2026-11-29, Version 3.4.0
 =========================
 
