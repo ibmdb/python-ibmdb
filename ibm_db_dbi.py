@@ -1898,7 +1898,6 @@ class Cursor(object):
         self._all_stmt_handlers = []
         self.__rowcount = -1
         self._prepare_helper(operation)
-        autocommit = 0
         autocommit_changed = False
         try:
             autocommit = ibm_db.autocommit(self.conn_handler)
@@ -1927,14 +1926,20 @@ class Cursor(object):
                 # Autocommit was switched off only for this batch. Undo the
                 # partial batch and switch it back on, so the connection is
                 # left in the state the caller had before executemany().
+                rolled_back = False
                 try:
-                    ibm_db.rollback(self.conn_handler)
+                    rolled_back = bool(ibm_db.rollback(self.conn_handler))
                 except Exception as rollback_inst:
                     LogMsg(ERROR, f"Rollback after executemany failure failed: {rollback_inst}")
-                try:
-                    ibm_db.autocommit(self.conn_handler, autocommit)
-                except Exception as restore_inst:
-                    LogMsg(ERROR, f"Restoring autocommit after executemany failure failed: {restore_inst}")
+                if rolled_back:
+                    try:
+                        ibm_db.autocommit(self.conn_handler, autocommit)
+                    except Exception as restore_inst:
+                        LogMsg(ERROR, f"Restoring autocommit after executemany failure failed: {restore_inst}")
+                else:
+                    # Re-enabling autocommit could commit the partial batch.
+                    LogMsg(ERROR, "Rollback failed after executemany failure; autocommit left off "
+                           "to avoid committing a partial batch")
             self.messages.append(Error(inst))
             LogMsg(ERROR, f"Error in executemany: {inst}")
             raise self.messages[len(self.messages) - 1]

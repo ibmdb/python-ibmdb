@@ -3,6 +3,8 @@ Unreleased
 
  * Fix result metadata leaks caused by initializing the column cache twice (Andre Eckardt)
 
+ * Restore autocommit in Cursor.executemany() when the batch fails. The partial batch is now rolled back, so a failed executemany() on an autocommit connection is all-or-nothing instead of leaving an open transaction (JONGWON JANG)
+
 
 2026-11-29, Version 3.4.0
 =========================
